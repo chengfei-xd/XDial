@@ -434,6 +434,7 @@ final class EmbeddedSingBoxRuntime {
         reporter.setTask(id: "dns:scenario", state: .running)
         reporter.setTask(id: "data-plane:sing-box", state: .running)
         try checkCancellation(cancellation)
+        LibboxSetClientVersion(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
         guard let instance = LibboxNew(callback) else {
             throw RuntimeError.unavailable
         }
@@ -1944,6 +1945,7 @@ final class EmbeddedSingBoxRuntime {
         defer { acquisitionLock.unlock() }
         try checkCancellation(cancellation)
         let bootstrapCallback = BootstrapEngineCallback(logger: logger)
+        LibboxSetClientVersion(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
         guard let instance = LibboxNew(bootstrapCallback) else {
             throw RuntimeError.unavailable
         }

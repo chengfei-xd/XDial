@@ -201,7 +201,7 @@ test-patched-sing-box: $(PATCHED_WORKFILE)
 test-patched-sslcon: $(PATCHED_WORKFILE)
 	cd $(PATCHED_GO_DIR)/sslcon && \
 		GOWORK='$(PATCHED_WORKFILE)' GOFLAGS= go test -race \
-			./auth ./session ./vpn -count=1
+			./auth ./session ./utils ./vpn -count=1
 
 test: public-content-gate $(PATCHED_WORKFILE) test-patched-tailscale test-patched-sing-box test-patched-sslcon sing-box-test-validator
 	PATH="$(dir $(SING_BOX_TEST_BINARY)):$(PATH)" $(PATCHED_GO_ENV) go test -tags '$(MOBILE_LIBBOX_TAGS)' ./core/... ./cmd/xdial/ -v -count=1

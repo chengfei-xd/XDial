@@ -212,6 +212,14 @@ public final class TunnelService extends VpnService {
    JSONArray systemDNS = new JSONArray();
    for(java.net.InetAddress server : links.getDnsServers()) systemDNS.put(server.getHostAddress());
    stage="核心初始化";
+   String clientVersion="";
+   try{
+    android.content.pm.PackageInfo info=android.os.Build.VERSION.SDK_INT>=33
+     ?getPackageManager().getPackageInfo(getPackageName(),android.content.pm.PackageManager.PackageInfoFlags.of(0))
+     :getPackageManager().getPackageInfo(getPackageName(),0);
+    if(info.versionName!=null)clientVersion=info.versionName;
+   }catch(Exception ignored){}
+   Libbox.setClientVersion(clientVersion);
    core=Libbox.new_(new Callback(){
     public void onStatusChanged(String json){}
     public void onError(long code,String message){enqueue(()->{

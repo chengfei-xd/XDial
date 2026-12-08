@@ -1,0 +1,519 @@
+diff --git a/auth/xdial_user_agent_test.go b/auth/xdial_user_agent_test.go
+new file mode 100644
+index 0000000..d5081cd
+--- /dev/null
++++ b/auth/xdial_user_agent_test.go
+@@ -0,0 +1,109 @@
++package auth
++
++import (
++	"bufio"
++	"fmt"
++	"io"
++	"net/http"
++	"runtime"
++	"strings"
++	"testing"
++	"time"
++
++	"sslcon/base"
++	"sslcon/proto"
++	"sslcon/session"
++	"sslcon/utils"
++)
++
++func TestAuthRequestsIncludeXDialUserAgent(t *testing.T) {
++	oldCiscoCompat := base.Cfg.CiscoCompat
++	oldAgentName := base.Cfg.AgentName
++	oldAgentVersion := base.Cfg.AgentVersion
++	oldXDialVersion := base.Cfg.XDialClientVersion()
++	oldToken, oldCookie := session.Sess.SessionToken, WebVpnCookie
++	defer func() {
++		base.Cfg.CiscoCompat = oldCiscoCompat
++		base.Cfg.AgentName = oldAgentName
++		base.Cfg.AgentVersion = oldAgentVersion
++		base.Cfg.SetXDialClientVersion(oldXDialVersion)
++		session.Sess.SessionToken, WebVpnCookie = oldToken, oldCookie
++	}()
++
++	platform := utils.FirstUpper(runtime.GOOS + "_" + runtime.GOARCH)
++	base.Cfg.CiscoCompat = true
++	base.Cfg.AgentName = ""
++	base.Cfg.AgentVersion = "4.10.07062"
++
++	cases := []struct {
++		name         string
++		xdialVersion string
++		wantUA       string
++	}{
++		{
++			name:         "with version",
++			xdialVersion: "0.9.15",
++			wantUA:       "AnyConnect " + platform + " 4.10.07062 XDial/0.9.15",
++		},
++		{
++			name:         "without version",
++			xdialVersion: "",
++			wantUA:       "AnyConnect " + platform + " 4.10.07062 XDial",
++		},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			base.Cfg.SetXDialClientVersion(tc.xdialVersion)
++			client, server := authenticatedTLSPipe(t)
++			defer installAuthTestConnection(t, client)()
++
++			gotUAs := make(chan string, 2)
++			serverErr := make(chan error, 1)
++			go func() {
++				reader := bufio.NewReader(server)
++				responses := []string{
++					`<config-auth type="auth-request"><auth><form action="/auth"/></auth></config-auth>`,
++					`<config-auth type="complete"><session-token>tok-1</session-token></config-auth>`,
++				}
++				for _, body := range responses {
++					req, err := http.ReadRequest(reader)
++					if err != nil {
++						serverErr <- err
++						return
++					}
++					_, _ = io.Copy(io.Discard, req.Body)
++					gotUAs <- req.Header.Get("User-Agent")
++					if _, err := fmt.Fprintf(server, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s", len(body), body); err != nil {
++						serverErr <- err
++						return
++					}
++				}
++				serverErr <- nil
++				_, _ = io.Copy(io.Discard, server)
++			}()
++
++			if err := BeginHandshake(time.Second); err != nil {
++				t.Fatalf("BeginHandshake() error = %v", err)
++			}
++			if err := tplPost(tplInit, "", new(proto.DTD)); err != nil {
++				t.Fatalf("tplPost(tplInit) error = %v", err)
++			}
++			if err := PasswordAuth(); err != nil {
++				t.Fatalf("PasswordAuth() error = %v", err)
++			}
++			if err := <-serverErr; err != nil {
++				t.Fatalf("mock auth server error = %v", err)
++			}
++			for _, stage := range []string{"init", "password"} {
++				got := <-gotUAs
++				if got != tc.wantUA {
++					t.Fatalf("%s auth User-Agent = %q, want %q", stage, got, tc.wantUA)
++				}
++				if !strings.HasPrefix(got, "AnyConnect ") {
++					t.Fatalf("%s auth User-Agent = %q missing AnyConnect prefix", stage, got)
++				}
++			}
++		})
++	}
++}
+diff --git a/base/config.go b/base/config.go
+index 3d2f8a6..b6371d9 100644
+--- a/base/config.go
++++ b/base/config.go
+@@ -15,6 +15,7 @@ type ClientConfig struct {
+ 	AgentName          string `json:"agent_name"`
+ 	AgentVersion       string `json:"agent_version"`
+ 	xdialForceDPD      int
++	xdialClientVersion string
+ }
+ 
+ // SetXDialForceDPD sets the client-owned dead-peer interval before a session
+@@ -31,6 +32,28 @@ func (c *ClientConfig) XDialForceDPD() int {
+ 	return c.xdialForceDPD
+ }
+ 
++// SetXDialClientVersion sets the XDial client version appended to AnyConnect
++// HTTP User-Agent headers. Empty or invalid values fall back to "XDial".
++func (c *ClientConfig) SetXDialClientVersion(version string) {
++	if c == nil {
++		return
++	}
++	cleaned := SanitizeXDialClientVersion(version)
++	xdialClientVersionMu.Lock()
++	c.xdialClientVersion = cleaned
++	xdialClientVersionMu.Unlock()
++}
++
++func (c *ClientConfig) XDialClientVersion() string {
++	if c == nil {
++		return ""
++	}
++	xdialClientVersionMu.RLock()
++	version := c.xdialClientVersion
++	xdialClientVersionMu.RUnlock()
++	return version
++}
++
+ // Interface 应该由外部接口设置
+ type Interface struct {
+ 	Name    string `json:"name"`
+diff --git a/base/xdial_user_agent.go b/base/xdial_user_agent.go
+new file mode 100644
+index 0000000..82d77f9
+--- /dev/null
++++ b/base/xdial_user_agent.go
+@@ -0,0 +1,34 @@
++package base
++
++import (
++	"strings"
++	"sync"
++)
++
++const maxXDialClientVersionLength = 64
++
++var xdialClientVersionMu sync.RWMutex
++
++// SanitizeXDialClientVersion trims outer horizontal whitespace and validates
++// that the remaining string is a safe HTTP User-Agent product-version token.
++// Any newline, control character, internal whitespace, delimiter, or non-ASCII
++// character is rejected (returning "") so callers fall back to "XDial".
++func SanitizeXDialClientVersion(raw string) string {
++	v := strings.Trim(raw, " \t")
++	if len(v) > 1 && (v[0] == 'v' || v[0] == 'V') && v[1] >= '0' && v[1] <= '9' {
++		v = v[1:]
++	}
++	if v == "" || len(v) > maxXDialClientVersionLength {
++		return ""
++	}
++	for i := 0; i < len(v); i++ {
++		b := v[i]
++		isAlpha := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
++		isDigit := b >= '0' && b <= '9'
++		isAllowedPunct := b == '.' || b == '-' || b == '_' || b == '+'
++		if !isAlpha && !isDigit && !isAllowedPunct {
++			return ""
++		}
++	}
++	return v
++}
+diff --git a/utils/utils.go b/utils/utils.go
+index 60fb797..981e2a9 100644
+--- a/utils/utils.go
++++ b/utils/utils.go
+@@ -39,10 +39,22 @@ func SetCommonHeader(req *http.Request) {
+ 	if base.Cfg.CiscoCompat || base.Cfg.AgentName == "" {
+ 		base.Cfg.AgentName = "AnyConnect"
+ 	}
+-	req.Header.Set("User-Agent", fmt.Sprintf("%s %s %s", base.Cfg.AgentName, FirstUpper(runtime.GOOS+"_"+runtime.GOARCH), base.Cfg.AgentVersion))
++	req.Header.Set("User-Agent", buildUserAgent(base.Cfg.AgentName, FirstUpper(runtime.GOOS+"_"+runtime.GOARCH), base.Cfg.AgentVersion, base.Cfg.XDialClientVersion()))
+ 	req.Header.Set("Content-Type", "application/xml")
+ }
+ 
++func buildUserAgent(agentName, platform, agentVersion, xdialVersion string) string {
++	baseAgent := fmt.Sprintf("%s %s %s", agentName, platform, agentVersion)
++	if strings.TrimSpace(agentVersion) == "" {
++		baseAgent = fmt.Sprintf("%s %s", agentName, platform)
++	}
++	token := "XDial"
++	if cleanVersion := base.SanitizeXDialClientVersion(xdialVersion); cleanVersion != "" {
++		token = "XDial/" + cleanVersion
++	}
++	return baseAgent + " " + token
++}
++
+ func IpMask2CIDR(ip, mask string) string {
+ 	length, _ := net.IPMask(net.ParseIP(mask).To4()).Size()
+ 	return fmt.Sprintf("%s/%v", ip, length)
+diff --git a/utils/xdial_user_agent_test.go b/utils/xdial_user_agent_test.go
+new file mode 100644
+index 0000000..b889529
+--- /dev/null
++++ b/utils/xdial_user_agent_test.go
+@@ -0,0 +1,188 @@
++package utils
++
++import (
++	"bytes"
++	"net/http"
++	"runtime"
++	"strings"
++	"testing"
++
++	"sslcon/base"
++)
++
++func TestSetCommonHeaderAppendsXDialToken(t *testing.T) {
++	oldCiscoCompat := base.Cfg.CiscoCompat
++	oldAgentName := base.Cfg.AgentName
++	oldAgentVersion := base.Cfg.AgentVersion
++	oldXDialVersion := base.Cfg.XDialClientVersion()
++	defer func() {
++		base.Cfg.CiscoCompat = oldCiscoCompat
++		base.Cfg.AgentName = oldAgentName
++		base.Cfg.AgentVersion = oldAgentVersion
++		base.Cfg.SetXDialClientVersion(oldXDialVersion)
++	}()
++
++	platform := FirstUpper(runtime.GOOS + "_" + runtime.GOARCH)
++
++	cases := []struct {
++		name         string
++		ciscoCompat  bool
++		agentName    string
++		agentVersion string
++		xdialVersion string
++		want         string
++	}{
++		{
++			name:         "versioned release",
++			ciscoCompat:  true,
++			agentName:    "CustomAgent",
++			agentVersion: "4.10.07062",
++			xdialVersion: "0.9.15",
++			want:         "AnyConnect " + platform + " 4.10.07062 XDial/0.9.15",
++		},
++		{
++			name:         "leading v stripped before digit",
++			ciscoCompat:  true,
++			agentName:    "",
++			agentVersion: "4.10.07062",
++			xdialVersion: "v0.9.15-beta.1",
++			want:         "AnyConnect " + platform + " 4.10.07062 XDial/0.9.15-beta.1",
++		},
++		{
++			name:         "outer spaces trimmed",
++			ciscoCompat:  true,
++			agentName:    "",
++			agentVersion: "4.10.07062",
++			xdialVersion: " \t 0.9.15+build.1 \t ",
++			want:         "AnyConnect " + platform + " 4.10.07062 XDial/0.9.15+build.1",
++		},
++		{
++			name:         "dev label kept",
++			ciscoCompat:  true,
++			agentName:    "",
++			agentVersion: "4.10.07062",
++			xdialVersion: "dev",
++			want:         "AnyConnect " + platform + " 4.10.07062 XDial/dev",
++		},
++		{
++			name:         "empty version falls back to XDial",
++			ciscoCompat:  true,
++			agentName:    "",
++			agentVersion: "4.10.07062",
++			xdialVersion: "",
++			want:         "AnyConnect " + platform + " 4.10.07062 XDial",
++		},
++		{
++			name:         "whitespace only version falls back to XDial",
++			ciscoCompat:  true,
++			agentName:    "",
++			agentVersion: "4.10.07062",
++			xdialVersion: "   \t  ",
++			want:         "AnyConnect " + platform + " 4.10.07062 XDial",
++		},
++		{
++			name:         "empty agent version avoids double space",
++			ciscoCompat:  true,
++			agentName:    "",
++			agentVersion: "",
++			xdialVersion: "0.9.15",
++			want:         "AnyConnect " + platform + " XDial/0.9.15",
++		},
++		{
++			name:         "non-compat preserves agent name and still appends XDial",
++			ciscoCompat:  false,
++			agentName:    "OpenConnect",
++			agentVersion: "4.10.07062",
++			xdialVersion: "0.9.15",
++			want:         "OpenConnect " + platform + " 4.10.07062 XDial/0.9.15",
++		},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			base.Cfg.CiscoCompat = tc.ciscoCompat
++			base.Cfg.AgentName = tc.agentName
++			base.Cfg.AgentVersion = tc.agentVersion
++			base.Cfg.SetXDialClientVersion(tc.xdialVersion)
++
++			req, err := http.NewRequest(http.MethodPost, "https://vpn.example/", nil)
++			if err != nil {
++				t.Fatalf("http.NewRequest() error = %v", err)
++			}
++			SetCommonHeader(req)
++
++			got := req.Header.Get("User-Agent")
++			if got != tc.want {
++				t.Fatalf("User-Agent = %q, want %q", got, tc.want)
++			}
++			if tc.ciscoCompat && !strings.HasPrefix(got, "AnyConnect ") {
++				t.Fatalf("User-Agent = %q lost AnyConnect compatibility prefix", got)
++			}
++			if gotCT := req.Header.Get("Content-Type"); gotCT != "application/xml" {
++				t.Fatalf("Content-Type = %q, want application/xml", gotCT)
++			}
++		})
++	}
++}
++
++func TestSetCommonHeaderSanitizesInvalidXDialVersions(t *testing.T) {
++	oldCiscoCompat := base.Cfg.CiscoCompat
++	oldAgentName := base.Cfg.AgentName
++	oldAgentVersion := base.Cfg.AgentVersion
++	oldXDialVersion := base.Cfg.XDialClientVersion()
++	defer func() {
++		base.Cfg.CiscoCompat = oldCiscoCompat
++		base.Cfg.AgentName = oldAgentName
++		base.Cfg.AgentVersion = oldAgentVersion
++		base.Cfg.SetXDialClientVersion(oldXDialVersion)
++	}()
++
++	platform := FirstUpper(runtime.GOOS + "_" + runtime.GOARCH)
++	base.Cfg.CiscoCompat = true
++	base.Cfg.AgentName = ""
++	base.Cfg.AgentVersion = "4.10.07062"
++	wantFallback := "AnyConnect " + platform + " 4.10.07062 XDial"
++
++	invalidVersions := []string{
++		"0.9.15\r\nX-Injected: 1",
++		"0.9.15\n",
++		"0.9.15\r",
++		"\r\n",
++		"0.9.15\x00",
++		"0.9.15\x1f",
++		"0.9.15\x7f",
++		"0.9 15",
++		"0.9\t15",
++		"0.9/15",
++		"0.9;foo",
++		"0.9(15)",
++		"0.9.15-测试",
++		strings.Repeat("1", 65),
++	}
++
++	for _, raw := range invalidVersions {
++		base.Cfg.SetXDialClientVersion(raw)
++		if got := base.Cfg.XDialClientVersion(); got != "" {
++			t.Fatalf("SetXDialClientVersion(%q) stored %q, want empty", raw, got)
++		}
++
++		req, err := http.NewRequest(http.MethodPost, "https://vpn.example/", nil)
++		if err != nil {
++			t.Fatalf("http.NewRequest() error = %v", err)
++		}
++		SetCommonHeader(req)
++
++		got := req.Header.Get("User-Agent")
++		if got != wantFallback {
++			t.Fatalf("SetCommonHeader for %q: User-Agent = %q, want %q", raw, got, wantFallback)
++		}
++
++		var wire bytes.Buffer
++		if err := req.Write(&wire); err != nil {
++			t.Fatalf("req.Write() for %q error = %v", raw, err)
++		}
++		if strings.Contains(wire.String(), "X-Injected") {
++			t.Fatalf("serialized request for %q leaked injected header: %q", raw, wire.String())
++		}
++	}
++}
+diff --git a/vpn/xdial_user_agent_test.go b/vpn/xdial_user_agent_test.go
+new file mode 100644
+index 0000000..774eb67
+--- /dev/null
++++ b/vpn/xdial_user_agent_test.go
+@@ -0,0 +1,95 @@
++package vpn
++
++import (
++	"bufio"
++	"fmt"
++	"io"
++	"net/http"
++	"runtime"
++	"strings"
++	"testing"
++	"time"
++
++	"sslcon/auth"
++	"sslcon/base"
++	"sslcon/utils"
++)
++
++func TestSetupTunnelConnectRequestIncludesXDialUserAgent(t *testing.T) {
++	oldCiscoCompat := base.Cfg.CiscoCompat
++	oldAgentName := base.Cfg.AgentName
++	oldAgentVersion := base.Cfg.AgentVersion
++	oldXDialVersion := base.Cfg.XDialClientVersion()
++	defer func() {
++		base.Cfg.CiscoCompat = oldCiscoCompat
++		base.Cfg.AgentName = oldAgentName
++		base.Cfg.AgentVersion = oldAgentVersion
++		base.Cfg.SetXDialClientVersion(oldXDialVersion)
++	}()
++
++	platform := utils.FirstUpper(runtime.GOOS + "_" + runtime.GOARCH)
++	base.Cfg.CiscoCompat = true
++	base.Cfg.AgentName = ""
++	base.Cfg.AgentVersion = "4.10.07062"
++
++	cases := []struct {
++		name         string
++		xdialVersion string
++		wantUA       string
++	}{
++		{
++			name:         "with version",
++			xdialVersion: "0.9.15",
++			wantUA:       "AnyConnect " + platform + " 4.10.07062 XDial/0.9.15",
++		},
++		{
++			name:         "without version",
++			xdialVersion: "",
++			wantUA:       "AnyConnect " + platform + " 4.10.07062 XDial",
++		},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			base.Cfg.SetXDialClientVersion(tc.xdialVersion)
++			client, server := tunnelTLSPipe(t)
++			defer installTunnelTestConnection(t, client)()
++
++			gotUA := make(chan string, 1)
++			serverErr := make(chan error, 1)
++			go func() {
++				req, err := http.ReadRequest(bufio.NewReader(server))
++				if err != nil {
++					serverErr <- err
++					return
++				}
++				if req.Method != http.MethodConnect {
++					serverErr <- fmt.Errorf("method = %s, want CONNECT", req.Method)
++					return
++				}
++				gotUA <- req.Header.Get("User-Agent")
++				_, err = server.Write([]byte("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"))
++				serverErr <- err
++				_, _ = io.Copy(io.Discard, server)
++			}()
++
++			if err := auth.BeginHandshake(time.Second); err != nil {
++				t.Fatalf("BeginHandshake() error = %v", err)
++			}
++			err := SetupTunnel()
++			if err == nil || !strings.Contains(err.Error(), "403") {
++				t.Fatalf("SetupTunnel() error = %v, want 403 negotiation rejection", err)
++			}
++			if err := <-serverErr; err != nil {
++				t.Fatalf("mock tunnel server error = %v", err)
++			}
++			got := <-gotUA
++			if got != tc.wantUA {
++				t.Fatalf("CONNECT User-Agent = %q, want %q", got, tc.wantUA)
++			}
++			if !strings.HasPrefix(got, "AnyConnect ") {
++				t.Fatalf("CONNECT User-Agent = %q missing AnyConnect prefix", got)
++			}
++		})
++	}
++}

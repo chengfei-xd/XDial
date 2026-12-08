@@ -2921,6 +2921,7 @@ final class TunnelManager: ObservableObject, TunnelManaging {
             return .failure(NSError(domain: "XDial", code: -5,
                 userInfo: [NSLocalizedDescriptionKey: "连接配置过大，无法安全启动"]))
         }
+        LibboxSetClientVersion(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
         var genError: NSError?
         let raw: String
         #if os(iOS)

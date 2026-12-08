@@ -9,7 +9,8 @@ expected=$(awk '/^go / { print $2 }' go.mod)
 [ -f build/patched-go/xdial.work ] || bash scripts/prepare-patched-go-mod.sh
 out="build/linux-service/$arch"
 mkdir -p "$out"
-GOWORK="$PWD/build/patched-go/xdial.work" GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go build -trimpath -tags with_gvisor,with_utls -ldflags '-s -w' -o "$out/xdial-service" ./cmd/xdial-service
+version=$(git describe --tags --always --dirty 2>/dev/null || true)
+GOWORK="$PWD/build/patched-go/xdial.work" GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go build -trimpath -tags with_gvisor,with_utls -ldflags "-s -w -X github.com/kafeifei/xdial/core/engine.defaultClientVersion=$version" -o "$out/xdial-service" ./cmd/xdial-service
 cp packaging/linux/xdial-service.service packaging/linux/install.sh "$out/"
 chmod 0755 "$out/install.sh"
 (cd "$out"; shasum -a 256 xdial-service xdial-service.service install.sh > SHA256SUMS)

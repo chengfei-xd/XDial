@@ -3,11 +3,14 @@ package main
 import (
 	"fmt"
 	"os"
+
+	"github.com/kafeifei/xdial/core/engine"
 )
 
 var version = "dev"
 
 func main() {
+	engine.SetClientVersion(version)
 	if len(os.Args) < 2 {
 		printUsage()
 		os.Exit(1)
