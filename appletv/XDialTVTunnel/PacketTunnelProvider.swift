@@ -247,6 +247,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 }
                 let basePath = FileManager.default.containerURL(
                     forSecurityApplicationGroupIdentifier: Self.appGroupID)?.path ?? ""
+                LibboxSetClientVersion(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
                 let result = LibboxGenerateNESessionResult(startBundle.preparationProfile, startBundle.server, basePath)!
                 guard self.isAttemptStarting(generation) else { return }
                 if !result.message.isEmpty {
