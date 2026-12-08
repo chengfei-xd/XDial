@@ -294,6 +294,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         // 2) 创建引擎实例。
         let engineToken = makeEngineToken()
         let cb = EngineCallback(provider: self, generation: generation, engineToken: engineToken)
+        LibboxSetClientVersion(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
         guard let lb = LibboxNew(cb) else {
             let err = providerError(4, "LibboxNew 返回 nil")
             failAttempt(generation, error: err, diagnosticStage: "engine_create_failed")
@@ -2575,6 +2576,7 @@ extension PacketTunnelProvider {
         }
         let token = makeEngineToken()
         let callback = EngineCallback(provider: self, generation: generation, engineToken: token)
+        LibboxSetClientVersion(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
         guard let replacement = LibboxNew(callback) else {
             return .failure(providerError(4, "LibboxNew 返回 nil"))
         }

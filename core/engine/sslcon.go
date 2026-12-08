@@ -12,14 +12,52 @@ import (
 	"sslcon/session"
 )
 
-const forcedAnyConnectDPDSeconds = 5
+const (
+	forcedAnyConnectDPDSeconds    = 5
+	defaultAnyConnectAgentVersion = "4.10.07062"
+)
 
 type anyConnectDPDConfigurator interface {
 	SetXDialForceDPD(seconds int)
 }
 
+type anyConnectClientVersionConfigurator interface {
+	SetXDialClientVersion(version string)
+}
+
 type anyConnectSessionDiagnostics interface {
 	XDialDiagnosticsJSON() string
+}
+
+// defaultClientVersion may be set at build time via
+// -ldflags "-X github.com/kafeifei/xdial/core/engine.defaultClientVersion=...".
+// SetClientVersion takes precedence over this build-time value.
+var (
+	defaultClientVersion string
+
+	clientVersionMu  sync.RWMutex
+	clientVersion    string
+	clientVersionSet bool
+)
+
+// SetClientVersion configures the XDial client version forwarded to AnyConnect
+// HTTP User-Agent headers. An empty or invalid value falls back to "XDial".
+func SetClientVersion(version string) {
+	clientVersionMu.Lock()
+	clientVersion = version
+	clientVersionSet = true
+	clientVersionMu.Unlock()
+}
+
+// ClientVersion returns the configured XDial client version, or the build-time
+// default when SetClientVersion has not been called.
+func ClientVersion() string {
+	clientVersionMu.RLock()
+	defer clientVersionMu.RUnlock()
+	if clientVersionSet {
+		return clientVersion
+	}
+	return defaultClientVersion
 }
 
 type VPNConfig struct {
@@ -75,17 +113,9 @@ func (c *VPNClient) Connect(cfg VPNConfig) (*VPNInfo, error) {
 	// Android's host already provides network facts. Do not query netlink or
 	// infer an interface through sslcon's standalone CLI discovery path.
 	auth.Prof.Initialized = runtime.GOOS == "android"
-	base.Cfg.NoTUN = true
-	base.Cfg.InsecureSkipVerify = cfg.AllowInsecure // 默认 false=验证证书，自签需显式 opt-in
-	base.Cfg.CiscoCompat = true
-	base.Cfg.LogLevel = "Info"
-	dpdConfig, ok := any(base.Cfg).(anyConnectDPDConfigurator)
-	if !ok {
-		return nil, fmt.Errorf(
-			"AnyConnect runtime does not support the required DPD policy",
-		)
+	if err := configureAnyConnectClient(cfg.AllowInsecure); err != nil {
+		return nil, err
 	}
-	dpdConfig.SetXDialForceDPD(forcedAnyConnectDPDSeconds)
 	base.InitLog()
 
 	auth.Prof.Host = cfg.Server
@@ -111,6 +141,31 @@ func (c *VPNClient) Connect(cfg VPNConfig) (*VPNInfo, error) {
 	}
 
 	return c.info, nil
+}
+
+func configureAnyConnectClient(allowInsecure bool) error {
+	base.Cfg.NoTUN = true
+	base.Cfg.InsecureSkipVerify = allowInsecure // 默认 false=验证证书，自签需显式 opt-in
+	base.Cfg.CiscoCompat = true
+	if base.Cfg.AgentVersion == "" {
+		base.Cfg.AgentVersion = defaultAnyConnectAgentVersion
+	}
+	base.Cfg.LogLevel = "Info"
+	dpdConfig, ok := any(base.Cfg).(anyConnectDPDConfigurator)
+	if !ok {
+		return fmt.Errorf(
+			"AnyConnect runtime does not support the required DPD policy",
+		)
+	}
+	dpdConfig.SetXDialForceDPD(forcedAnyConnectDPDSeconds)
+	versionConfig, ok := any(base.Cfg).(anyConnectClientVersionConfigurator)
+	if !ok {
+		return fmt.Errorf(
+			"AnyConnect runtime does not support the required client version header",
+		)
+	}
+	versionConfig.SetXDialClientVersion(ClientVersion())
+	return nil
 }
 
 func (c *VPNClient) Session() *session.ConnSession {

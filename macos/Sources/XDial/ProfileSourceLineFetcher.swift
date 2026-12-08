@@ -79,6 +79,7 @@ enum ProfileSourceLineFetcher {
     private static func importInApplication(
         _ request: ProfileSourceLineFetchRequest, lineName: String
     ) async throws -> String {
+        LibboxSetClientVersion(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
         guard let instance = LibboxNew(nil) else {
             throw ProfileLibraryError.invalid("无法启动线路下载，原配置已保留")
         }

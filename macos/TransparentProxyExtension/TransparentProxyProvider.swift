@@ -807,6 +807,7 @@ final class TransparentProxyProvider: NETransparentProxyProvider, NEAppProxyUDPF
             self.profileSourceFetchQueue.async { [weak self] in
                 var code = "fetch-failed"
                 var content: String?
+                LibboxSetClientVersion(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
                 if let instance = LibboxNew(nil) {
                     var error: NSError?
                     let imported = instance.importProfileSource(

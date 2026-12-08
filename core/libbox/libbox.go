@@ -72,6 +72,13 @@ func DetectUnderlayInterface() (string, error) {
 	return engine.DetectUnderlayInterface(context.Background())
 }
 
+// SetClientVersion configures the XDial client version appended to AnyConnect
+// HTTP User-Agent headers (XDial/<version>, falling back to XDial when empty
+// or invalid).
+func SetClientVersion(version string) {
+	engine.SetClientVersion(version)
+}
+
 // 错误分类码:通过 Callback.OnError 传给 Swift 侧,让上层能按大类做区分处理
 // (比如"配置错" vs "网络错"给不同的用户提示),而不必解析 Go error 字符串。
 // 刻意只分几大类,不做细粒度设计。
