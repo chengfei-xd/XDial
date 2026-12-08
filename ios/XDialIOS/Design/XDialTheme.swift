@@ -1,8 +1,8 @@
 import SwiftUI
 import UIKit
 
-/// 手机端的颜色、圆角和通用样式。色值与 macOS 的 XDialBrandPalette 保持一致，
-/// 让图标、桌面版和手机版是同一套石青色系。
+/// iOS 与 iPadOS 的颜色、圆角和通用样式。色值与 macOS 的 XDialBrandPalette 保持一致，
+/// 让图标、桌面版和移动端是同一套石青色系。
 enum XDialTheme {
     static let canvas = dynamic(light: 0xE9EDEF, dark: 0x15181A)
     static let surface = dynamic(light: 0xFFFFFF, dark: 0x23272A)
@@ -14,6 +14,8 @@ enum XDialTheme {
     static let inkTertiary = dynamic(light: 0x8D989D, dark: 0x6C777C)
 
     static let accent = dynamic(light: 0x3F5C69, dark: 0xA2B3BC)
+    /// 侧栏选中胶囊底色：明暗模式均保持深石青色，确保系统白色选中字形对比度充足。
+    static let sidebarSelection = dynamic(light: 0x3F5C69, dark: 0x3B5866)
     static let success = dynamic(light: 0x2F7D57, dark: 0x6FCB9B)
     static let warning = dynamic(light: 0x9A6A16, dark: 0xE0B265)
     static let danger = dynamic(light: 0xA6453A, dark: 0xE79584)
@@ -78,6 +80,17 @@ extension View {
             )
             .shadow(color: .black.opacity(0.04), radius: 12, y: 4)
     }
+
+    /// 在 iPad 上以宽敞的页面尺寸展示内容丰富的弹层（设置、线路与规则、云主机向导等）；
+    /// iPhone 和窄分屏下由系统自动回落为常规弹层。
+    @ViewBuilder
+    func xdialPageSheet() -> some View {
+        if #available(iOS 18.0, *) {
+            self.presentationSizing(.page)
+        } else {
+            self
+        }
+    }
 }
 
 @available(iOS 26.0, *)
@@ -106,6 +119,7 @@ struct XDialPrimaryButtonStyle: ButtonStyle {
                 in: RoundedRectangle(cornerRadius: XDialTheme.controlRadius, style: .continuous),
                 fallback: tint.opacity(isEnabled ? 1 : 0.35)
             )
+            .hoverEffect(.highlight)
             .scaleEffect(configuration.isPressed ? 0.98 : 1)
             .animation(.snappy(duration: 0.18), value: configuration.isPressed)
     }
@@ -127,6 +141,7 @@ struct XDialPillButtonStyle: ButtonStyle {
                 in: Capsule(),
                 fallback: tint.opacity(configuration.isPressed ? 0.2 : 0.12)
             )
+            .hoverEffect(.highlight)
     }
 }
 

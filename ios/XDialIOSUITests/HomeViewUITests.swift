@@ -5,6 +5,56 @@ import XCTest
 @MainActor
 final class HomeViewUITests: XCTestCase {
     #if targetEnvironment(simulator)
+    func testIPhoneLandscapeSettingsStayNavigable() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone)
+        let previousOrientation = XCUIDevice.shared.orientation
+        defer { XCUIDevice.shared.orientation = previousOrientation }
+        XCUIDevice.shared.orientation = .landscapeLeft
+        let app = launchApp()
+        app.buttons["home-settings"].tap()
+        let form = app.collectionViews["settings-general-form"]
+        XCTAssertTrue(form.waitForExistence(timeout: 3))
+        XCTAssertFalse(app.buttons["settings-sidebar-toggle"].exists)
+        let advanced = app.buttons["settings-advanced"]
+        for _ in 0..<8 where !advanced.isHittable {
+            form.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.78)).press(
+                forDuration: 0.05,
+                thenDragTo: form.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.31))
+            )
+        }
+        advanced.tap()
+        XCTAssertTrue(app.buttons["line-row-vpn"].waitForExistence(timeout: 3))
+        app.buttons["line-row-vpn"].tap()
+        XCTAssertTrue(app.navigationBars["编辑线路"].waitForExistence(timeout: 3))
+        app.navigationBars["编辑线路"].buttons["BackButton"].tap()
+        XCTAssertTrue(app.buttons["settings-done"].waitForExistence(timeout: 3))
+    }
+
+    func testIPadHidingAndRestoringSettingsSidebarKeepsLineEditorOpen() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad)
+        let previousOrientation = XCUIDevice.shared.orientation
+        defer { XCUIDevice.shared.orientation = previousOrientation }
+        XCUIDevice.shared.orientation = .landscapeLeft
+        let app = launchApp()
+        app.buttons["home-settings"].tap()
+        let sidebarToggle = app.buttons["settings-sidebar-toggle"]
+        let sidebarGeneral = app.buttons["settings-sidebar-general"]
+        XCTAssertTrue(sidebarGeneral.waitForExistence(timeout: 5))
+        app.buttons["settings-advanced"].tap()
+        let line = app.buttons["line-row-vpn"]
+        XCTAssertTrue(line.waitForExistence(timeout: 3))
+        line.tap()
+        let editor = app.navigationBars["编辑线路"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 3))
+
+        sidebarToggle.tap()
+        XCTAssertFalse(sidebarGeneral.exists)
+        XCTAssertTrue(editor.exists)
+        sidebarToggle.tap()
+        XCTAssertTrue(sidebarGeneral.waitForExistence(timeout: 3))
+        XCTAssertTrue(editor.exists)
+    }
+
     func testBackgroundSpeedIsOptionalAndRemembered() {
         let fresh = XCUIApplication()
         fresh.resetAuthorizationStatus(for: .location)
