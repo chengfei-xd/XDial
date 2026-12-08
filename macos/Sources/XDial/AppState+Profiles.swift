@@ -87,6 +87,7 @@ extension AppState {
         var seed: SeedProfile?
         do { seed = try SeedProfile.load() }
         catch { profileOperationError = "预置配置无效：\(error.localizedDescription)" }
+        bundledSeedProfile = seed
         var seeded: ProfileLibrary?
         do {
             let loaded = try profileLibraryStore.loadOrCreate {
@@ -116,6 +117,7 @@ extension AppState {
         guard engine.status == "disconnected", !isBusy, profileLibraryLoaded else { return }
         do {
             let seed = try SeedProfile.load()
+            bundledSeedProfile = seed
             let ledger = try SeedProfileLedger.load()
             let id = seed.flatMap { ledger.entries[$0.name]?.profileID } ?? UUID().uuidString.lowercased()
             let fresh = try ProfileLibraryMigration.seedLibrary(seed, id: id) {
@@ -146,6 +148,10 @@ extension AppState {
             try ProfileDocumentService.importDocument($0, profileID: $1)
         }
         if let targets = result.regionTargets { regionScenarioTargets = targets }
+        if !seed.regions.isEmpty {
+            let resolution = seed.resolveRegionTargets(in: result.library ?? original, preferredTargets: regionScenarioTargets)
+            appLog(RegionSelectionDiagnostics.targetsAlignedLog(resolution))
+        }
         if let failure = result.failure {
             profileOperationError = (entry == nil ? "未能加入预置配置「\(seed.name)」：" : "未能更新「\(seed.name)」：")
                 + failure.localizedDescription
@@ -300,6 +306,7 @@ extension AppState {
 
     func applyCloudConfiguration(_ archive: CloudConfiguration) throws {
         guard !isBusy, engine.status == "disconnected" else { throw CloudSyncIssue(.deferredUntilDisconnect) }
+        let previousAutomaticScenario = automaticScenario
         let library = try cloudLibraryToApply(archive)
         try writeProfileLibrary(library, recordUserModification: false)
         isApplyingCloudConfiguration = true
@@ -307,7 +314,27 @@ extension AppState {
         profileLibrary = library
         profile = library.snapshot()
         browsedProfileID = library.activeProfileID
+        reconcileRegionScenarioTargets(for: library)
         applyCloudPreferences(archive.settings)
+        reconcileAutomaticScenarioAfterCloudSync(previousAutomaticScenario: previousAutomaticScenario)
+    }
+
+    private func reconcileRegionScenarioTargets(for library: ProfileLibrary) {
+        guard let seed = bundledSeedProfile, !seed.regions.isEmpty else { return }
+        let resolution = seed.resolveRegionTargets(in: library, preferredTargets: regionScenarioTargets)
+        regionScenarioTargets = resolution.targets
+        appLog(RegionSelectionDiagnostics.targetsAlignedLog(resolution))
+        guard resolution.matchedCount > 0 else { return }
+        do {
+            var ledger = try SeedProfileLedger.load()
+            if var entry = ledger.entries[seed.name], entry.regionTargets != resolution.targets {
+                entry.regionTargets = resolution.targets
+                ledger.entries[seed.name] = entry
+                try ledger.save()
+            }
+        } catch {
+            appLog("region scenario targets ledger update skipped: \(error.localizedDescription)")
+        }
     }
 
     func prepareMergedCloudUpload(_ archive: CloudConfiguration) throws -> CloudConfiguration {

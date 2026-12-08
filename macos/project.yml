@@ -403,7 +403,9 @@ targets:
       - Sources/XDial/ScenarioIconCatalog.swift
       - ../apple/Home/ScenarioSelectionPolicy.swift
       - ../apple/Home/ScenarioDescriber.swift
+      - ../apple/Home/UnderlayCountryLookup.swift
       - Sources/XDial/ScenarioSelectionReason.swift
+      - Sources/XDial/RegionSelectionDiagnostics.swift
       - Sources/XDial/DirectCountryProbe.swift
       - Sources/XDial/WiFiSSIDAccessPolicy.swift
       - Sources/XDial/WiFiLinkState.swift

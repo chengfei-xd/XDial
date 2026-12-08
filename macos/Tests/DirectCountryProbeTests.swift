@@ -5,17 +5,38 @@ final class DirectCountryProbeTests: XCTestCase {
     func testBusyRepliesRetryUntilCountryIsFound() async {
         var requests = 0
         var delays: [Duration] = []
+        var reported: [(String?, Int)] = []
         let country = await DirectCountryProbe.run {
             requests += 1
             return requests < 3 ? .failure("probe-busy") : .country("NZ")
         } wait: { delay in
             delays.append(delay)
+        } reportSuccess: { code, attempts in
+            reported.append((code, attempts))
         } reportFailure: { code, _ in
             XCTFail("Unexpected failure: \(code)")
         }
         XCTAssertEqual(country, "NZ")
         XCTAssertEqual(requests, 3)
         XCTAssertEqual(delays, [.seconds(2), .seconds(2)])
+        XCTAssertEqual(reported.count, 1)
+        XCTAssertEqual(reported[0].0, "NZ")
+        XCTAssertEqual(reported[0].1, 3)
+    }
+
+    func testEmptyCountryReplyReportsSuccessWithNilCountry() async {
+        var reported: [(String?, Int)] = []
+        let country = await DirectCountryProbe.run {
+            .country(nil)
+        } reportSuccess: { code, attempts in
+            reported.append((code, attempts))
+        } reportFailure: { code, _ in
+            XCTFail("Unexpected failure: \(code)")
+        }
+        XCTAssertNil(country)
+        XCTAssertEqual(reported.count, 1)
+        XCTAssertNil(reported[0].0)
+        XCTAssertEqual(reported[0].1, 1)
     }
 
     func testPersistentBusyStopsAtFifteenRequests() async {

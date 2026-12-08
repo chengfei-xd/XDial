@@ -755,4 +755,194 @@ final class ProfileLibraryMigrationTests: XCTestCase {
         XCTAssertEqual(updatedBeside.snapshot().ruleSets.first { $0.id == scopedCN }?.fetchLineID, scopedVPN)
         XCTAssertEqual(updatedBeside.snapshot().ruleSets.first { $0.id == "cn" }?.fetchLineID, "direct")
     }
+
+    func testClonedScenarioIDMatchesGoDocumentIDContract() {
+        XCTAssertEqual(
+            SeedProfile.clonedScenarioID(namespace: "seed-ns", sourceID: "domestic"),
+            "scenario-56ceb08e7cdb918d1de7e91d"
+        )
+    }
+
+    func testRegionTargetsAlignToMobileCloudIDsAndHealLedgerOnStartup() throws {
+        let directory = try temporaryHome()
+        let seedJSON = """
+        {
+          "format": "xdial-mobile-seed",
+          "schema_version": 1,
+          "revision": 4,
+          "region_scenarios": { "CN": "domestic", "HK": "hkmo", "MO": "hkmo", "*": "overseas" },
+          "profile": {
+            "scenarios": [
+              { "id": "domestic" },
+              { "id": "hkmo" },
+              { "id": "overseas" }
+            ]
+          }
+        }
+        """
+        try Data(seedJSON.utf8).write(to: directory.appendingPathComponent("Seed.json"))
+        let seed = try XCTUnwrap(SeedProfile.load(directory: directory))
+
+        func importCloned(_: String, _ id: String) -> Profile {
+            var p = Profile()
+            p.profileID = id
+            p.lines = [Line(id: "direct", name: "直连", type: "direct")]
+            p.scenarios = [
+                Scenario(id: SeedProfile.clonedScenarioID(namespace: id, sourceID: "domestic"), name: "在国内", defaultLineID: "direct"),
+                Scenario(id: SeedProfile.clonedScenarioID(namespace: id, sourceID: "hkmo"), name: "在港澳", defaultLineID: "direct"),
+                Scenario(id: SeedProfile.clonedScenarioID(namespace: id, sourceID: "overseas"), name: "在国外", defaultLineID: "direct"),
+            ]
+            p.activeScenarioID = p.scenarios[0].id
+            return p
+        }
+
+        // 1. Fresh Mac install creates hashed IDs in its own profile namespace.
+        let macProfileID = "mac-local-uuid"
+        let fresh = try XCTUnwrap(ProfileLibraryMigration.seedLibrary(seed, id: macProfileID, importDocument: importCloned))
+        let firstLaunch = ProfileLibraryMigration.applying(
+            seed, createdProfileID: macProfileID, entry: nil, to: fresh,
+            currentRegionTargets: [:], importDocument: importCloned
+        )
+        let localTargets = try XCTUnwrap(firstLaunch.regionTargets)
+        XCTAssertEqual(localTargets["CN"], SeedProfile.clonedScenarioID(namespace: macProfileID, sourceID: "domestic"))
+        XCTAssertEqual(localTargets["*"], SeedProfile.clonedScenarioID(namespace: macProfileID, sourceID: "overseas"))
+
+        // Second launch with unchanged local library produces no library or ledger rewrite.
+        let unchangedSecond = ProfileLibraryMigration.applying(
+            seed, createdProfileID: nil, entry: firstLaunch.entry, to: fresh,
+            currentRegionTargets: localTargets, importDocument: importCloned
+        )
+        XCTAssertNil(unchangedSecond.library)
+        XCTAssertNil(unchangedSecond.entry)
+        XCTAssertEqual(unchangedSecond.regionTargets, localTargets)
+
+        // 2. iCloud sync delivers an iOS profile with raw mobile seed IDs (domestic/hkmo/overseas).
+        var mobileProfile = Profile()
+        mobileProfile.lines = [Line(id: "direct", name: "直连", type: "direct")]
+        mobileProfile.scenarios = [
+            Scenario(id: "domestic", name: "在国内", defaultLineID: "direct"),
+            Scenario(id: "hkmo", name: "在港澳", defaultLineID: "direct"),
+            Scenario(id: "overseas", name: "在国外", defaultLineID: "direct"),
+        ]
+        mobileProfile.activeScenarioID = "overseas"
+        let syncedFromMobile = try fresh.applyingCloudProfile(mobileProfile, library: nil).validated()
+
+        // Immediate alignment during applyCloudConfiguration resolves stale Mac hashes to raw IDs.
+        let cloudResolution = seed.resolveRegionTargets(in: syncedFromMobile, preferredTargets: localTargets)
+        XCTAssertEqual(cloudResolution.source, .rawSeed)
+        XCTAssertEqual(cloudResolution.matchedCount, 4)
+        XCTAssertEqual(cloudResolution.targets, ["CN": "domestic", "HK": "hkmo", "MO": "hkmo", "*": "overseas"])
+
+        // Upgrade / restart with stale ledger entry (still holding Mac hashed targets) heals both
+        // in-memory targets and the ledger entry.
+        let healedLaunch = ProfileLibraryMigration.applying(
+            seed, createdProfileID: nil, entry: firstLaunch.entry, to: syncedFromMobile,
+            currentRegionTargets: localTargets, importDocument: importCloned
+        )
+        XCTAssertNil(healedLaunch.library)
+        XCTAssertEqual(healedLaunch.regionTargets, ["CN": "domestic", "HK": "hkmo", "MO": "hkmo", "*": "overseas"])
+        XCTAssertEqual(healedLaunch.entry?.regionTargets, ["CN": "domestic", "HK": "hkmo", "MO": "hkmo", "*": "overseas"])
+
+        // Once healed, a subsequent launch makes no further ledger write.
+        let stableAfterHeal = ProfileLibraryMigration.applying(
+            seed, createdProfileID: nil, entry: healedLaunch.entry, to: syncedFromMobile,
+            currentRegionTargets: healedLaunch.regionTargets ?? [:], importDocument: importCloned
+        )
+        XCTAssertNil(stableAfterHeal.entry)
+        XCTAssertEqual(stableAfterHeal.regionTargets, ["CN": "domestic", "HK": "hkmo", "MO": "hkmo", "*": "overseas"])
+
+        // Even when ledger records a newer revision (downgrade / older bundled seed), raw mobile IDs still align.
+        let newerEntry = SeedProfileLedger.Entry(profileID: macProfileID, digest: "mobile-v1-99", regionTargets: localTargets)
+        let newerLaunch = ProfileLibraryMigration.applying(
+            seed, createdProfileID: nil, entry: newerEntry, to: syncedFromMobile,
+            currentRegionTargets: localTargets, importDocument: importCloned
+        )
+        XCTAssertEqual(newerLaunch.regionTargets, ["CN": "domestic", "HK": "hkmo", "MO": "hkmo", "*": "overseas"])
+        XCTAssertEqual(newerLaunch.entry?.regionTargets, ["CN": "domestic", "HK": "hkmo", "MO": "hkmo", "*": "overseas"])
+    }
+
+    func testRegionTargetsAlignToAnotherMacNamespaceAndScopedResourceIDs() throws {
+        let directory = try temporaryHome()
+        let seedJSON = """
+        {
+          "format": "xdial-mobile-seed",
+          "schema_version": 1,
+          "revision": 4,
+          "region_scenarios": { "CN": "domestic", "HK": "hkmo", "*": "overseas" },
+          "profile": {
+            "scenarios": [
+              { "id": "domestic" },
+              { "id": "hkmo" },
+              { "id": "overseas" }
+            ]
+          }
+        }
+        """
+        try Data(seedJSON.utf8).write(to: directory.appendingPathComponent("Seed.json"))
+        let seed = try XCTUnwrap(SeedProfile.load(directory: directory))
+
+        let localMacID = "mac-b-uuid"
+        let remoteMacID = "mac-a-uuid"
+        let staleLocalTargets = [
+            "CN": SeedProfile.clonedScenarioID(namespace: localMacID, sourceID: "domestic"),
+            "HK": SeedProfile.clonedScenarioID(namespace: localMacID, sourceID: "hkmo"),
+            "*": SeedProfile.clonedScenarioID(namespace: localMacID, sourceID: "overseas"),
+        ]
+
+        // Remote Mac A had its own cloned IDs, with one colliding scenario remapped via resourceIDs.
+        let remoteCN = SeedProfile.clonedScenarioID(namespace: remoteMacID, sourceID: "domestic")
+        let remoteHK = SeedProfile.clonedScenarioID(namespace: remoteMacID, sourceID: "hkmo")
+        let remoteOverseas = SeedProfile.clonedScenarioID(namespace: remoteMacID, sourceID: "overseas")
+        let scopedOverseas = "resource-scoped-overseas"
+
+        var remoteProfile = Profile()
+        remoteProfile.profileID = remoteMacID
+        remoteProfile.lines = [Line(id: "direct", name: "直连", type: "direct")]
+        remoteProfile.scenarios = [
+            Scenario(id: remoteCN, name: "在国内", defaultLineID: "direct"),
+            Scenario(id: scopedOverseas, name: "在国外", defaultLineID: "direct"),
+        ]
+        remoteProfile.activeScenarioID = scopedOverseas
+        let remoteRecord = ProfileRecord(
+            id: remoteMacID,
+            name: "Seed",
+            profile: ProfileLibrary.resourcesOnly(remoteProfile),
+            resourceIDs: [remoteOverseas: scopedOverseas]
+        )
+        var syncedFromMacA = ProfileLibrary()
+        syncedFromMacA.profiles = [remoteRecord]
+        syncedFromMacA.scenarios = remoteProfile.scenarios
+        syncedFromMacA.activeScenarioID = scopedOverseas
+        syncedFromMacA.editingProfileID = remoteMacID
+        syncedFromMacA.scenarioSources = [remoteCN: remoteMacID, scopedOverseas: remoteMacID]
+        syncedFromMacA = try syncedFromMacA.validated()
+
+        // Partial preset (hkmo deleted on remote Mac) still aligns CN and * without fabricating hkmo.
+        let resolution = seed.resolveRegionTargets(in: syncedFromMacA, preferredTargets: staleLocalTargets)
+        XCTAssertEqual(resolution.source, .libraryProfile)
+        XCTAssertEqual(resolution.matchedCount, 2)
+        XCTAssertEqual(resolution.totalCount, 3)
+        XCTAssertEqual(resolution.targets, ["CN": remoteCN, "HK": remoteHK, "*": scopedOverseas])
+
+        // Deleted preset (no matching scenarios remain) falls back without rewriting ledger entry.
+        let starter = try ProfileLibraryMigration.starterLibrary(id: "personal")
+        let deletedEntry = SeedProfileLedger.Entry(profileID: localMacID, digest: seed.digest, regionTargets: staleLocalTargets)
+        let afterDelete = ProfileLibraryMigration.applying(
+            seed, createdProfileID: nil, entry: deletedEntry, to: starter,
+            currentRegionTargets: staleLocalTargets
+        ) { _, _ in
+            var p = Profile()
+            p.lines = [Line(id: "direct", name: "直连", type: "direct")]
+            p.scenarios = [
+                Scenario(id: staleLocalTargets["CN"]!, name: "在国内", defaultLineID: "direct"),
+                Scenario(id: staleLocalTargets["HK"]!, name: "在港澳", defaultLineID: "direct"),
+                Scenario(id: staleLocalTargets["*"]!, name: "在国外", defaultLineID: "direct"),
+            ]
+            p.activeScenarioID = p.scenarios[0].id
+            return p
+        }
+        XCTAssertNil(afterDelete.library)
+        XCTAssertNil(afterDelete.entry)
+        XCTAssertEqual(afterDelete.regionTargets, staleLocalTargets)
+    }
 }
