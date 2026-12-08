@@ -830,7 +830,9 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
     /// probes, which also start when a transaction commits. Losing that race is not an answer:
     /// wait while the lease is busy, and stop at any other failure or cancellation.
     func directCountry(transactionID: String) async -> String? {
-        await DirectCountryProbe.run {
+        let started = Date()
+        func elapsedMS() -> Int { max(0, Int((Date().timeIntervalSince(started) * 1000).rounded())) }
+        return await DirectCountryProbe.run {
             let result: Result<ProviderDiagnosticsData, Error> = await withCheckedContinuation { continuation in
                 sendProviderDiagnostics(.init(cmd: .probeDirectCountry, transactionID: transactionID), timeout: 7) {
                     continuation.resume(returning: $0)
@@ -842,8 +844,10 @@ final class TransparentProxyManager: NSObject, OSSystemExtensionRequestDelegate 
             case let .failure(error):
                 return .failure((error as? ProviderDiagnosticsHostError)?.code ?? "provider-direct-country-failed")
             }
+        } reportSuccess: { country, attempts in
+            appLog(RegionSelectionDiagnostics.providerLookupLog(country: country, attempts: attempts, elapsedMS: elapsedMS()))
         } reportFailure: { code, attempt in
-            appLog("exit country check failed code=\(code) attempts=\(attempt)")
+            appLog(RegionSelectionDiagnostics.providerLookupFailureLog(code: code, attempts: attempt, elapsedMS: elapsedMS()))
         }
     }
 

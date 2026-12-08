@@ -9,6 +9,7 @@ enum DirectCountryProbe {
     static func run(
         request: () async -> Response,
         wait: (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        reportSuccess: (String?, Int) -> Void = { _, _ in },
         reportFailure: (String, Int) -> Void
     ) async -> String? {
         let maximumAttempts = 15
@@ -18,6 +19,7 @@ enum DirectCountryProbe {
             guard !Task.isCancelled else { return nil }
             switch response {
             case let .country(country):
+                reportSuccess(country, attempt)
                 return country
             case let .failure(code):
                 guard code == "probe-busy", attempt < maximumAttempts else {

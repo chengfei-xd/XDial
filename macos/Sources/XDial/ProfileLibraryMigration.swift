@@ -103,7 +103,16 @@ enum ProfileLibraryMigration {
                          importDocument: (String, String) throws -> Profile) -> SeedApplication {
         let profileID = createdProfileID ?? entry?.profileID ?? UUID().uuidString.lowercased()
         if createdProfileID == nil, let entry, entry.isNewer(than: seed) {
-            return SeedApplication(regionTargets: entry.regionTargets ?? [:])
+            let stored = entry.regionTargets ?? [:]
+            if !seed.regions.isEmpty || !stored.isEmpty {
+                let resolved = seed.resolveRegionTargets(in: library, preferredTargets: stored)
+                let healedEntry: SeedProfileLedger.Entry? =
+                    resolved.matchedCount > 0 && resolved.targets != entry.regionTargets
+                    ? .init(profileID: entry.profileID, digest: entry.digest, regionTargets: resolved.targets)
+                    : nil
+                return SeedApplication(entry: healedEntry, regionTargets: resolved.targets)
+            }
+            return SeedApplication(regionTargets: stored)
         }
         var regions: [String: String]?
         if !seed.regions.isEmpty, let imported = try? importDocument(seed.text, profileID) {
@@ -117,11 +126,26 @@ enum ProfileLibraryMigration {
             }
             return regions.mapValues { mapping[$0] ?? $0 }
         }
-        guard entry?.digest != seed.digest else { return SeedApplication(regionTargets: scoped(library)) }
+        func aligned(_ library: ProfileLibrary) -> SeedProfile.RegionTargetsResolution? {
+            let preferred = scoped(library)
+            guard !seed.regions.isEmpty || !(preferred ?? [:]).isEmpty else { return nil }
+            return seed.resolveRegionTargets(in: library, preferredTargets: preferred)
+        }
+        func healedEntry(for resolved: SeedProfile.RegionTargetsResolution?) -> SeedProfileLedger.Entry? {
+            guard let entry, let resolved,
+                  resolved.matchedCount > 0,
+                  resolved.targets != entry.regionTargets else { return nil }
+            return .init(profileID: entry.profileID, digest: entry.digest, regionTargets: resolved.targets)
+        }
+        guard entry?.digest != seed.digest else {
+            let resolved = aligned(library)
+            return SeedApplication(entry: healedEntry(for: resolved), regionTargets: resolved?.targets)
+        }
         var updated: ProfileLibrary?
         if createdProfileID == nil {
             if entry != nil && !library.profiles.contains(where: { $0.id == profileID }) {
-                return SeedApplication(regionTargets: scoped(library))
+                let resolved = aligned(library)
+                return SeedApplication(entry: healedEntry(for: resolved), regionTargets: resolved?.targets)
             }
             do {
                 let incoming = try importDocument(seed.text, profileID)
@@ -139,10 +163,10 @@ enum ProfileLibraryMigration {
                     updated = try merging(incoming, named: seed.name, id: profileID, into: library)
                 }
             } catch {
-                return SeedApplication(regionTargets: regions, failure: error)
+                return SeedApplication(regionTargets: aligned(library)?.targets ?? regions, failure: error)
             }
         }
-        let targets = scoped(updated ?? library)
+        let targets = aligned(updated ?? library)?.targets
         return SeedApplication(library: updated,
                                entry: .init(profileID: profileID, digest: seed.digest,
                                             regionTargets: targets ?? currentRegionTargets),
@@ -484,10 +508,96 @@ struct SeedProfile: Equatable {
         }, uniquingKeysWith: { a, _ in a })
     }
 
+    struct RegionTargetsResolution: Equatable {
+        enum Source: String, Equatable {
+            case preferred = "preferred"
+            case rawSeed = "seed-raw"
+            case libraryProfile = "library-profile"
+            case fallback = "fallback"
+        }
+
+        let targets: [String: String]
+        let source: Source
+        let matchedCount: Int
+        let totalCount: Int
+    }
+
+    /// Matches Go's `config.documentID(namespace, "scenario", sourceID)` used by `CloneProfile`.
+    static func clonedScenarioID(namespace: String, sourceID: String) -> String {
+        let digest = SHA256.hash(data: Data("\(namespace)\0scenario\0\(sourceID)".utf8))
+        let hex = digest.prefix(12).map { String(format: "%02x", $0) }.joined()
+        return "scenario-" + hex
+    }
+
     func regionTargets(in imported: Profile) -> [String: String] {
         guard sourceScenarioIDs.count == imported.scenarios.count else { return [:] }
         let ids = Dictionary(uniqueKeysWithValues: zip(sourceScenarioIDs, imported.scenarios.map(\.id)))
         return regions.compactMapValues { ids[$0] }
+    }
+
+    /// Aligns region-to-Scenario targets with the Scenarios actually present in `library`.
+    /// macOS imports a bundled mobile seed through `CloneProfile`, hashing raw IDs (such as
+    /// `domestic`) into per-install `scenario-<hash>` IDs, whereas iOS/tvOS keep the raw IDs
+    /// and another Mac generates hashes under its own Profile ID. After iCloud sync (or on
+    /// restart with an already-synced library), this picks the representation that actually
+    /// resolves to Scenarios present in `library`.
+    func resolveRegionTargets(
+        in library: ProfileLibrary,
+        preferredTargets: [String: String]? = nil
+    ) -> RegionTargetsResolution {
+        let scenarioIDs = Set(library.scenarios.map(\.id))
+        var candidates: [(targets: [String: String], source: RegionTargetsResolution.Source)] = []
+        if let preferredTargets, !preferredTargets.isEmpty {
+            candidates.append((preferredTargets, .preferred))
+        }
+        if !regions.isEmpty {
+            candidates.append((regions, .rawSeed))
+
+            var seenNamespaces = Set<String>()
+            var namespaces: [String] = []
+            for record in library.profiles where seenNamespaces.insert(record.id).inserted {
+                namespaces.append(record.id)
+            }
+            for sourceProfileID in Set(library.scenarioSources.values).sorted()
+                where seenNamespaces.insert(sourceProfileID).inserted {
+                namespaces.append(sourceProfileID)
+            }
+            let resourceIDsByProfile = Dictionary(
+                uniqueKeysWithValues: library.profiles.compactMap { record in
+                    record.resourceIDs.map { (record.id, $0) }
+                }
+            )
+            for namespace in namespaces {
+                let remapping = resourceIDsByProfile[namespace]
+                let mapped = regions.mapValues { sourceID in
+                    let cloned = Self.clonedScenarioID(namespace: namespace, sourceID: sourceID)
+                    return remapping?[cloned] ?? cloned
+                }
+                candidates.append((mapped, .libraryProfile))
+            }
+        }
+
+        var best: RegionTargetsResolution?
+        for (targets, source) in candidates {
+            let hits = targets.values.filter { scenarioIDs.contains($0) }.count
+            guard hits > 0 else { continue }
+            if best == nil || hits > best!.matchedCount {
+                best = RegionTargetsResolution(
+                    targets: targets,
+                    source: source,
+                    matchedCount: hits,
+                    totalCount: targets.count
+                )
+            }
+        }
+        if let best { return best }
+        let fallback = (preferredTargets?.isEmpty == false ? preferredTargets : nil) ?? regions
+        return RegionTargetsResolution(
+            targets: fallback,
+            source: .fallback,
+            matchedCount: 0,
+            totalCount: fallback.count
+        )
     }
 
     var digest: String {

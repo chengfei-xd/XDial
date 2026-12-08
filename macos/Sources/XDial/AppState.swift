@@ -38,6 +38,7 @@ final class AppState: ObservableObject {
     @Published private(set) var wifiSSIDAccessState:
         WiFiSSIDAccessState = .checking
 
+    var bundledSeedProfile: SeedProfile?
     var regionScenarioTargets: [String: String] = [:]
     /// The App Store build shows what it contacts before it first goes online (App Review 5.4).
     /// Until the notice is confirmed it starts no connection, prepares no system component and
@@ -60,6 +61,10 @@ final class AppState: ObservableObject {
     private var currentScenarioNetwork: String {
         ScenarioNetworkIdentity.key(path: scenarioPathSignature, ssid: currentSSID)
     }
+    private var currentScenarioNetworkToken: String {
+        ScenarioNetworkIdentity.diagnosticToken(path: scenarioPathSignature, ssid: currentSSID)
+    }
+    private var lastRegionMatchDiagnostic: String?
     private var regionSurveyStatus: String?
     private var scenarioPathSignature: String?
     private var regionSurvey: Task<Void, Never>?
@@ -130,6 +135,7 @@ final class AppState: ObservableObject {
         exitCountry = nil
         surveyingRegion = false
         regionSurveyFailed = false
+        lastRegionMatchDiagnostic = nil
         guard dataUseNoticeAccepted, automaticScenario, !regionScenarioTargets.isEmpty,
               currentSSID.flatMap({ profile.scenario(matchingSSID: $0) }) == nil else { return }
         surveyingRegion = true
@@ -147,7 +153,15 @@ final class AppState: ObservableObject {
                 code = await TransparentProxyManager.shared.directCountry(transactionID: transaction)
                 queried = true
             } else if engine.status == "disconnected" {
-                code = await UnderlayCountryLookup.lookup().code
+                let evidence = await UnderlayCountryLookup.lookupWithEvidence()
+                guard !Task.isCancelled else { return }
+                appLog(
+                    RegionSelectionDiagnostics.underlayLookupLog(
+                        evidence,
+                        networkToken: currentScenarioNetworkToken
+                    )
+                )
+                code = evidence.code
                 queried = true
             } else {
                 code = nil
@@ -162,12 +176,57 @@ final class AppState: ObservableObject {
         }
     }
 
+    func reconcileAutomaticScenarioAfterCloudSync(previousAutomaticScenario: Bool) {
+        lastRegionMatchDiagnostic = nil
+        let hasMatchedSSID = currentSSID.flatMap { profile.scenario(matchingSSID: $0) } != nil
+        let action = PostCloudSyncScenarioAction.decide(
+            previousAutomaticScenario: previousAutomaticScenario,
+            automaticScenario: automaticScenario,
+            hasMatchedSSID: hasMatchedSSID,
+            hasKnownExitCountry: exitCountry != nil,
+            surveyingRegion: surveyingRegion,
+            canSurveyRegion: dataUseNoticeAccepted && !regionScenarioTargets.isEmpty
+        )
+        appLog(
+            RegionSelectionDiagnostics.cloudSyncEvaluationLog(
+                action: action,
+                activeScenarioID: profile.activeScenarioID,
+                exitCountry: exitCountry,
+                hasMatchedSSID: hasMatchedSSID
+            )
+        )
+        switch action {
+        case .none, .alreadyHandledByToggle:
+            break
+        case .evaluateNow, .evaluateNowAndAwaitInFlightSurvey:
+            activateScenarioForCurrentSSIDIfNeeded(forceMatching: true)
+        case .refreshRegionAndEvaluate:
+            refreshRegionSelection()
+            activateScenarioForCurrentSSIDIfNeeded(forceMatching: true)
+        }
+    }
+
     private func regionMatch() -> String? {
-        guard automaticScenario,
-              let target = ScenarioAutoDecision.regionPick(countryCode: exitCountry, regionScenarios: regionScenarioTargets,
-                                                            scenarioIDs: profile.scenarios.map(\.id))?.scenarioID,
-              scenarioSwitchGuard.mayAutoSwitch(to: target, network: currentScenarioNetwork) else { return nil }
-        return target
+        let decision = RegionMatchDecision.evaluate(
+            automaticScenario: automaticScenario,
+            exitCountry: exitCountry,
+            regionScenarios: regionScenarioTargets,
+            scenarioIDs: profile.scenarios.map(\.id)
+        ) { target in
+            scenarioSwitchGuard.mayAutoSwitch(to: target, network: currentScenarioNetwork)
+        }
+        if !regionScenarioTargets.isEmpty || decision.country != nil {
+            let line = RegionSelectionDiagnostics.regionDecisionLog(
+                decision,
+                activeScenarioID: profile.activeScenarioID,
+                networkToken: currentScenarioNetworkToken
+            )
+            if line != lastRegionMatchDiagnostic {
+                lastRegionMatchDiagnostic = line
+                appLog(line)
+            }
+        }
+        return decision.selectedTargetID
     }
 
     var requiresSSIDAccess: Bool {
@@ -2478,8 +2537,9 @@ final class AppState: ObservableObject {
         let rawMatch = currentSSID.flatMap {
             profile.scenario(matchingSSID: $0)?.id
         }
+        let resolvedRegionMatch = rawMatch == nil ? regionMatch() : nil
         if let activeIntent = activeNetworkEpochScenarioSwitchIntent,
-           (rawMatch ?? regionMatch()) != activeIntent.desiredScenarioID {
+           (rawMatch ?? resolvedRegionMatch) != activeIntent.desiredScenarioID {
             supersedeAutomaticScenarioSwitchForNewEpoch(reason: .scenarioMatchChanged)
         }
         let currentDesiredScenarioID = scenarioSwitchTargetID
@@ -2494,10 +2554,19 @@ final class AppState: ObservableObject {
             matchedScenarioID: rawMatch,
             forceMatching: forceMatching
         )
-        let matchedScenarioID = rawMatch == nil ? regionMatch() : wifiMatch
+        let matchedScenarioID = rawMatch == nil ? resolvedRegionMatch : wifiMatch
         if engine.status == "disconnected", !automaticScenarioChangeKeepsConnection,
            let target = matchedScenarioID, target != profile.activeScenarioID {
-            _ = persistActiveScenario(target)
+            let previousID = profile.activeScenarioID
+            if persistActiveScenario(target) {
+                appLog(
+                    RegionSelectionDiagnostics.idleScenarioPersistedLog(
+                        from: previousID,
+                        to: target,
+                        source: rawMatch == nil ? "region" : "wifi"
+                    )
+                )
+            }
             return
         }
         recordSSIDSelectionReason(
@@ -2646,9 +2715,10 @@ final class AppState: ObservableObject {
                     let rawMatch = self.automaticScenario ? wifi.ssid.flatMap {
                         self.profile.scenario(matchingSSID: $0)?.id
                     } : nil
+                    let resolvedRegionMatch = (self.automaticScenario && rawMatch == nil) ? self.regionMatch() : nil
                     if let activeIntent = self
                         .activeNetworkEpochScenarioSwitchIntent,
-                       (rawMatch ?? self.regionMatch()) != activeIntent.desiredScenarioID {
+                       (rawMatch ?? resolvedRegionMatch) != activeIntent.desiredScenarioID {
                         self.supersedeAutomaticScenarioSwitchForNewEpoch(reason: .scenarioMatchChanged)
                     }
                     let currentDesiredScenarioID =
@@ -2661,7 +2731,7 @@ final class AppState: ObservableObject {
                         link: wifi.link,
                         matchedScenarioID: rawMatch
                     )
-                    let matchedScenarioID = rawMatch == nil ? self.regionMatch() : wifiMatch
+                    let matchedScenarioID = rawMatch == nil ? resolvedRegionMatch : wifiMatch
                     self.recordSSIDSelectionReason(
                         ssid: wifi.ssid,
                         link: wifi.link,
