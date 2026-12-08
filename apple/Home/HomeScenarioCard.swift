@@ -68,6 +68,9 @@ struct HomeScenarioCard: View {
             }
             .shadow(color: .black.opacity(0.04), radius: 12, y: 4)
             .contentShape(RoundedRectangle(cornerRadius: XDialTheme.cardRadius, style: .continuous))
+            #if os(iOS)
+            .hoverEffect(.highlight)
+            #endif
         }
         .buttonStyle(.plain)
 

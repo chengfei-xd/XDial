@@ -3,6 +3,8 @@ import UniformTypeIdentifiers
 
 struct ConfigurationView: View {
     @EnvironmentObject private var app: AppState
+    /// 由 iPad 侧栏传入时固定显示对应分区，隐藏顶部重复的分段选择器。
+    var lockedSection: ConfigSection? = nil
     @State private var section: ConfigSection = .lines
     @State private var showAddSubscription = false
     @State private var showCloudHostSetup = false
@@ -10,23 +12,28 @@ struct ConfigurationView: View {
     @State private var refreshingSubscriptionIDs: Set<String> = []
     @State private var subscriptionErrors: [String: String] = [:]
 
+    private var activeSection: ConfigSection { lockedSection ?? section }
+
     var body: some View {
         VStack(spacing: 0) {
-            Picker("", selection: $section) {
-                ForEach(ConfigSection.allCases) { item in
-                    Text(item.title(app)).tag(item)
+            if lockedSection == nil {
+                Picker("", selection: $section) {
+                    ForEach(ConfigSection.allCases) { item in
+                        Text(item.title(app)).tag(item)
+                    }
                 }
+                .pickerStyle(.segmented)
+                .padding()
             }
-            .pickerStyle(.segmented)
-            .padding()
 
             if app.hasPendingRuntimeChanges {
                 PendingRuntimeChangesBanner()
                     .padding(.horizontal)
+                    .padding(.top, lockedSection == nil ? 0 : 12)
                     .padding(.bottom, 8)
             }
 
-            switch section {
+            switch activeSection {
             case .lines: lineList
             case .rules: ruleList
             case .subscriptions: subscriptionList
@@ -34,7 +41,7 @@ struct ConfigurationView: View {
             }
         }
         .background(XDialTheme.canvas.ignoresSafeArea())
-        .navigationTitle(app.tr("线路与规则", "Lines & Rules"))
+        .navigationTitle(lockedSection?.fullTitle(app) ?? app.tr("线路与规则", "Lines & Rules"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -44,6 +51,7 @@ struct ConfigurationView: View {
         }
         .sheet(isPresented: $showCloudHostSetup) {
             CloudHostSetupSheet()
+                .xdialPageSheet()
         }
         .sheet(isPresented: $showAddSubscription) {
             AddSubscriptionView()
@@ -56,7 +64,7 @@ struct ConfigurationView: View {
 
     @ViewBuilder
     private var addControl: some View {
-        switch section {
+        switch activeSection {
         case .lines:
             Menu {
                 addLineButton(type: "vpn", name: "AnyConnect")
@@ -418,9 +426,18 @@ struct ConfigurationView: View {
     }
 }
 
-private enum ConfigSection: String, CaseIterable, Identifiable {
+enum ConfigSection: String, CaseIterable, Identifiable, Hashable {
     case lines, rules, subscriptions, scenarios
     var id: String { rawValue }
+
+    var symbol: String {
+        switch self {
+        case .lines: return "point.3.connected.trianglepath.dotted"
+        case .rules: return "list.bullet.rectangle"
+        case .subscriptions: return "link"
+        case .scenarios: return "square.grid.2x2"
+        }
+    }
 
     @MainActor
     func title(_ app: AppState) -> String {
@@ -429,6 +446,16 @@ private enum ConfigSection: String, CaseIterable, Identifiable {
         case .rules: return app.tr("规则", "Rules")
         case .subscriptions: return app.tr("订阅", "Subs")
         case .scenarios: return app.tr("场景", "Scenes")
+        }
+    }
+
+    @MainActor
+    func fullTitle(_ app: AppState) -> String {
+        switch self {
+        case .lines: return app.tr("线路", "Lines")
+        case .rules: return app.tr("规则", "Rules")
+        case .subscriptions: return app.tr("订阅", "Subscriptions")
+        case .scenarios: return app.tr("场景", "Scenarios")
         }
     }
 }
@@ -547,22 +574,6 @@ private struct LineEditorView: View {
             Button(app.tr("好", "OK"), role: .cancel) {}
         } message: {
             Text(saveFailureMessage ?? app.tr("无法保存配置，请重试。", "Could not save the configuration. Please try again."))
-        }
-        .confirmationDialog(
-            app.tr("退出这条 Tailscale 线路？", "Sign Out This Tailscale Line?"),
-            isPresented: $showingTailscaleLogoutConfirmation,
-            titleVisibility: .visible
-        ) {
-            Button(app.tr("退出登录", "Sign Out"), role: .destructive) {
-                logoutTailscale()
-            }
-            .accessibilityIdentifier("tailscale-logout-confirm")
-            Button(app.tr("取消", "Cancel"), role: .cancel) {}
-        } message: {
-            Text(app.tr(
-                "只会退出 XDial 内的这条线路，不影响手机上的 Tailscale App 或其他线路。",
-                "This signs out only this XDial line. It does not affect the Tailscale app or other lines."
-            ))
         }
     }
 
@@ -756,6 +767,22 @@ private struct LineEditorView: View {
                             }
                             .accessibilityIdentifier("tailscale-logout")
                             .disabled(isLoggingOutTailscale || app.tailscaleSetupLineID != lineID)
+                            .confirmationDialog(
+                                app.tr("退出这条 Tailscale 线路？", "Sign Out This Tailscale Line?"),
+                                isPresented: $showingTailscaleLogoutConfirmation,
+                                titleVisibility: .visible
+                            ) {
+                                Button(app.tr("退出登录", "Sign Out"), role: .destructive) {
+                                    logoutTailscale()
+                                }
+                                .accessibilityIdentifier("tailscale-logout-confirm")
+                                Button(app.tr("取消", "Cancel"), role: .cancel) {}
+                            } message: {
+                                Text(MobileDeviceCopy.tailscaleSignOutMessage(
+                                    isChinese: app.language == .zh,
+                                    isPad: MobileDeviceCopy.isCurrentDevicePad
+                                ))
+                            }
                         }
                     }
 

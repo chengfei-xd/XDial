@@ -61,9 +61,9 @@ struct SignInSheet: View {
                     }
 
                     Label(
-                        app.tr(
-                            "账号和密码只保存在这台手机的钥匙串里。",
-                            "Your account stays in this iPhone's Keychain."
+                        MobileDeviceCopy.keychainStorageNote(
+                            isChinese: app.language == .zh,
+                            isPad: MobileDeviceCopy.isCurrentDevicePad
                         ),
                         systemImage: "lock.shield"
                     )
@@ -73,6 +73,8 @@ struct SignInSheet: View {
                 .padding(.horizontal, 22)
                 .padding(.top, 8)
                 .padding(.bottom, 24)
+                .frame(maxWidth: HomeLayout.compactFormMaxWidth)
+                .frame(maxWidth: .infinity)
             }
             .scrollDismissesKeyboard(.interactively)
             .background(XDialTheme.canvas.ignoresSafeArea())
@@ -82,6 +84,8 @@ struct SignInSheet: View {
                 }
                 .buttonStyle(XDialPrimaryButtonStyle())
                 .disabled(!canSubmit)
+                .frame(maxWidth: HomeLayout.compactFormMaxWidth)
+                .frame(maxWidth: .infinity)
                 .padding(.horizontal, 22)
                 .padding(.vertical, 12)
                 .background(.bar)
@@ -90,6 +94,7 @@ struct SignInSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(app.tr("取消", "Cancel")) { close() }
+                        .keyboardShortcut(.cancelAction)
                 }
             }
             .navigationBarTitleDisplayMode(.inline)
@@ -239,9 +244,9 @@ struct SignInSheet: View {
     private func submit() {
         guard canSubmit else { return }
         guard app.saveAccount(lineID: lineID, server: server, username: username, password: password) else {
-            errorMessage = app.tr(
-                "没能保存。请解锁手机后再试一次。",
-                "Couldn't save. Unlock the iPhone and try again."
+            errorMessage = MobileDeviceCopy.unlockDeviceToSaveError(
+                isChinese: app.language == .zh,
+                isPad: MobileDeviceCopy.isCurrentDevicePad
             )
             return
         }

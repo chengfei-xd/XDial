@@ -33,61 +33,68 @@ struct HomeView: View {
 
     var body: some View {
         GeometryReader { proxy in
-            // 横屏和 iPhone Duo 展开后足够宽：左边拨盘，右边场景和账号。
-            let isWide = proxy.size.width >= 700
-            let columns = isWide
-                ? AnyLayout(HStackLayout(alignment: .top, spacing: 32))
+            let layout = HomeLayout.resolve(size: proxy.size)
+            let columns = layout.usesTwoColumns
+                ? AnyLayout(HStackLayout(alignment: .top, spacing: layout.columnSpacing))
                 : AnyLayout(VStackLayout(spacing: 22))
-            // 拨盘跟着屏幕高度走：矮屏（Duo 折叠、横屏）缩小，展开的大屏放大一点。
-            let dialDiameter = isWide
-                ? min(240, max(170, proxy.size.height * 0.36))
-                : min(216, max(160, proxy.size.height * 0.26))
+            let cockpit = columns {
+                VStack(spacing: 22) {
+                    hero(dialDiameter: layout.dialDiameter)
+
+                    if app.requiresUserAction {
+                        tailscaleSignInCard
+                    }
+                    if isDegraded {
+                        routeCheckNote
+                    }
+                    if let suggested = suggestedScenario {
+                        suggestionCard(suggested)
+                    }
+                    if app.isConnected, let switchFailure = app.scenarioSwitchFailure {
+                        switchFailureCard(switchFailure)
+                    }
+                    if app.hasPendingRuntimeChanges {
+                        PendingRuntimeChangesBanner()
+                    }
+                    if let problem, isIdle {
+                        problemCard(problem)
+                    } else if isIdle, !app.activeScenarioNeedsSignIn, !setupIssues.isEmpty {
+                        setupCard
+                    }
+                }
+                .frame(maxWidth: .infinity)
+
+                VStack(spacing: 22) {
+                    scenarioSection
+                    accountSection
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, layout.rightColumnTopPadding)
+            }
+
             ScrollView {
                 VStack(spacing: 12) {
                     header
-                    columns {
-                        VStack(spacing: 22) {
-                            hero(dialDiameter: dialDiameter)
-
-                            if app.requiresUserAction {
-                                tailscaleSignInCard
-                            }
-                            if isDegraded {
-                                routeCheckNote
-                            }
-                            if let suggested = suggestedScenario {
-                                suggestionCard(suggested)
-                            }
-                            if app.isConnected, let switchFailure = app.scenarioSwitchFailure {
-                                switchFailureCard(switchFailure)
-                            }
-                            if app.hasPendingRuntimeChanges {
-                                PendingRuntimeChangesBanner()
-                            }
-                            if let problem, isIdle {
-                                problemCard(problem)
-                            } else if isIdle, !app.activeScenarioNeedsSignIn, !setupIssues.isEmpty {
-                                setupCard
-                            }
+                    if layout.isSpacious {
+                        VStack(spacing: 0) {
+                            Spacer(minLength: 12)
+                            cockpit
+                            Spacer(minLength: 28)
+                            Spacer(minLength: 0)
                         }
-                        .frame(maxWidth: .infinity)
-
-                        VStack(spacing: 22) {
-                            scenarioSection
-                            accountSection
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, isWide ? 26 : 0)
+                        .frame(minHeight: max(0, proxy.size.height - 108))
+                    } else {
+                        cockpit
                     }
                 }
-                .padding(.horizontal, isWide ? 32 : 20)
+                .padding(.horizontal, layout.horizontalPadding)
                 .padding(.bottom, 28)
-                .frame(maxWidth: isWide ? 1080 : 560)
+                .frame(maxWidth: layout.maxContentWidth)
                 .frame(maxWidth: .infinity)
-                .animation(.smooth(duration: 0.4), value: isWide)
+                .animation(.smooth(duration: 0.4), value: layout.usesTwoColumns)
             }
+            .background(background(glowHeight: layout.backgroundGlowHeight))
         }
-        .background(background)
         .sheet(item: $signInLineID, onDismiss: connectIfRequested) { target in
             SignInSheet(lineID: target.id) {
                 connectAfterSignIn = true
@@ -97,14 +104,17 @@ struct HomeView: View {
         .sheet(isPresented: $showingSettings, onDismiss: { settingsStartsImport = false }) {
             MobileSettingsView(startsImport: $settingsStartsImport)
                 .environmentObject(app)
+                .xdialPageSheet()
         }
         .sheet(isPresented: $showingAdvanced) {
             AdvancedConfigurationSheet()
                 .environmentObject(app)
+                .xdialPageSheet()
         }
         .sheet(isPresented: $showingProblemDetail) {
             ProblemDetailSheet(detail: problemDetailText)
                 .environmentObject(app)
+                .xdialPageSheet()
         }
         .alert(
             app.tr("恢复默认配置？", "Restore the default configuration?"),
@@ -463,8 +473,10 @@ struct HomeView: View {
                     .frame(width: 36, height: 36)
                     .xdialGlass(interactive: true, in: Circle(), fallback: XDialTheme.surface)
                     .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
+                    .contentShape(Circle())
+                    .hoverEffect(.highlight)
             }
+            .keyboardShortcut(",", modifiers: .command)
             .accessibilityLabel(app.tr("设置", "Settings"))
             .accessibilityIdentifier("home-settings")
         }
@@ -572,7 +584,7 @@ struct HomeView: View {
         }
     }
 
-    private var background: some View {
+    private func background(glowHeight: CGFloat) -> some View {
         ZStack(alignment: .top) {
             XDialTheme.canvas
             LinearGradient(
@@ -580,7 +592,7 @@ struct HomeView: View {
                 startPoint: .top,
                 endPoint: .bottom
             )
-            .frame(height: 460)
+            .frame(height: glowHeight)
             .animation(.smooth(duration: 0.6), value: phase)
         }
         .ignoresSafeArea()
@@ -672,7 +684,7 @@ struct HomeView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            HStack(spacing: 10) {
+            WrappingActionRow(horizontalSpacing: 10, verticalSpacing: 8) {
                 actions()
             }
             .padding(.leading, 40)
@@ -826,7 +838,8 @@ struct HomeView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(16)
                     .background(XDialTheme.surface, in: RoundedRectangle(cornerRadius: XDialTheme.cardRadius))
-                    .contentShape(Rectangle())
+                    .contentShape(RoundedRectangle(cornerRadius: XDialTheme.cardRadius, style: .continuous))
+                    .hoverEffect(.highlight)
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("home-scenario-disclosure")
@@ -853,17 +866,15 @@ struct HomeView: View {
                         Button(app.tr("恢复默认配置", "Restore Defaults")) { isConfirmingReset = true }
                             .buttonStyle(XDialPillButtonStyle())
                     } else {
-                        HStack(spacing: 10) {
-                            Button(app.tr("导入配置", "Import")) {
-                                settingsStartsImport = true
-                                showingSettings = true
-                            }
-                            .buttonStyle(XDialPillButtonStyle())
-                            .accessibilityIdentifier("home-import-configuration")
-                            Button(app.tr("添加线路", "Add a Line")) { showingAdvanced = true }
-                                .buttonStyle(XDialPillButtonStyle())
-                                .accessibilityIdentifier("home-add-line")
+                        Button(app.tr("导入配置", "Import")) {
+                            settingsStartsImport = true
+                            showingSettings = true
                         }
+                        .buttonStyle(XDialPillButtonStyle())
+                        .accessibilityIdentifier("home-import-configuration")
+                        Button(app.tr("添加线路", "Add a Line")) { showingAdvanced = true }
+                            .buttonStyle(XDialPillButtonStyle())
+                            .accessibilityIdentifier("home-add-line")
                     }
                 }
             } else if !autoScenario || showingAutoScenarios {
@@ -932,6 +943,7 @@ struct HomeView: View {
                     }
                     .xdialCard(padding: 16)
                     .contentShape(RoundedRectangle(cornerRadius: XDialTheme.cardRadius, style: .continuous))
+                    .hoverEffect(.highlight)
                 }
                 .buttonStyle(.plain)
                 .accessibilityElement(children: .combine)
@@ -979,9 +991,9 @@ struct HomeView: View {
             .font(.headline)
             .foregroundStyle(XDialTheme.warning)
 
-            Text(app.tr(
-                "这是 XDial 内置线路的独立授权，和手机上的 Tailscale App 不共用。授权一次后会自动继续连接。",
-                "This authorizes XDial's built-in route separately from the Tailscale app. After a one-time sign-in, XDial continues connecting."
+            Text(MobileDeviceCopy.tailscaleHomeSignInNote(
+                isChinese: app.language == .zh,
+                isPad: MobileDeviceCopy.isCurrentDevicePad
             ))
             .font(.subheadline)
             .foregroundStyle(XDialTheme.inkSecondary)
@@ -1071,6 +1083,7 @@ struct HomeView: View {
 private struct ProblemDetailSheet: View {
     @EnvironmentObject private var app: AppState
     @Environment(\.dismiss) private var dismiss
+    @State private var copied = false
     let detail: String
 
     var body: some View {
@@ -1087,10 +1100,17 @@ private struct ProblemDetailSheet: View {
             .navigationTitle(app.tr("详情", "Details"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItemGroup(placement: .topBarLeading) {
                     ShareLink(item: detail) {
                         Image(systemName: "square.and.arrow.up")
                     }
+                    Button {
+                        UIPasteboard.general.string = detail
+                        copied = true
+                    } label: {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    }
+                    .accessibilityLabel(app.tr("复制详情", "Copy details"))
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(app.tr("完成", "Done")) { dismiss() }

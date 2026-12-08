@@ -17,296 +17,390 @@ struct MobileSettingsView: View {
     @State private var isConfirmingProfileRemoval = false
     @State private var notice: SettingsNotice?
     @State private var signInTarget: SettingsAccountTarget?
+    @State private var selectedPane: SettingsPane? = .general
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @AppStorage(ConnectionActivityController.preferenceKey) private var showsLiveActivity = true
     @AppStorage(ConnectionActivityController.backgroundSpeedKey) private var updatesBackgroundSpeed = false
     @Environment(\.dismiss) private var dismiss
 
+    private enum SettingsPane: Hashable {
+        case general
+        case locationScenarios
+        case diagnostics
+        case configuration(ConfigSection)
+    }
+
     var body: some View {
+        GeometryReader { proxy in
+            if HomeLayout.usesSplitSettings(sheetWidth: proxy.size.width) {
+                splitSettings
+            } else {
+                compactSettings
+            }
+        }
+        .sheet(item: $signInTarget) { target in
+            SignInSheet(lineID: target.id)
+                .environmentObject(app)
+        }
+        .fileExporter(
+            isPresented: $isExporting,
+            document: exportDocument,
+            contentType: .json,
+            defaultFilename: "XDial-configuration"
+        ) { result in
+            if case .failure(let error) = result {
+                showError(app.tr("导出失败", "Export failed"), error: error)
+            }
+            exportDocument = nil
+        }
+        .fileImporter(isPresented: $isImporting, allowedContentTypes: [.json]) { result in
+            handleImport(result)
+        }
+        .sheet(isPresented: $showingDataUseNotice) {
+            DataUseNoticeView(mode: .review)
+                .environmentObject(app)
+                .xdialPageSheet()
+        }
+        .task {
+            // 设置页弹出的动画还没结束时，系统会忽略再弹出的文件选择。
+            guard let startsImport, startsImport.wrappedValue else { return }
+            startsImport.wrappedValue = false
+            guard !app.hasActiveTunnel else { return }
+            try? await Task.sleep(for: .milliseconds(600))
+            isImporting = true
+        }
+        .alert(item: $notice) { notice in
+            Alert(
+                title: Text(notice.title),
+                message: Text(notice.message),
+                dismissButton: .default(Text(app.tr("好", "OK")))
+            )
+        }
+        .tint(XDialTheme.accent)
+    }
+
+    private var compactSettings: some View {
         NavigationStack {
-            Form {
-                Section {
-                    CloudConfigurationSettings(sync: app.cloudSync, chinese: app.language == .zh)
-                } header: {
-                    Text("iCloud").textCase(nil)
-                }
-                if let line = app.accountLine {
-                    Section(app.tr("账号", "Account")) {
-                        Button {
-                            signInTarget = SettingsAccountTarget(id: line.id)
-                        } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: "person.crop.circle.fill")
-                                    .font(.title)
-                                    .foregroundStyle(XDialTheme.accent)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(line.name.isEmpty
-                                         ? (app.hasCompanyPreset ? app.tr("公司 VPN", "Company VPN") : app.tr("VPN 账号", "VPN Account"))
-                                         : line.name)
-                                        .foregroundStyle(XDialTheme.ink)
-                                    Text(app.accountIsIncomplete
-                                         ? app.tr("未登录", "Not signed in")
-                                         : line.vpnUsername)
-                                        .font(.subheadline)
-                                        .foregroundStyle(XDialTheme.inkSecondary)
-                                }
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.footnote.weight(.semibold))
-                                    .foregroundStyle(XDialTheme.inkTertiary)
-                            }
-                        }
-                        .accessibilityIdentifier("settings-account")
+            generalForm(embeddedInSplitView: false)
+                .navigationTitle(app.tr("设置", "Settings"))
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(app.tr("完成", "Done")) { dismiss() }
+                            .accessibilityIdentifier("settings-done")
                     }
+                }
+        }
+    }
+
+    private var splitSettings: some View {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
+            List(selection: $selectedPane) {
+                Section {
+                    Label(app.tr("通用", "General"), systemImage: "gearshape")
+                        .tag(SettingsPane.general)
+                        .accessibilityIdentifier("settings-sidebar-general")
+                    Label(app.tr("地点场景", "Location scenarios"), systemImage: "mappin.and.ellipse")
+                        .tag(SettingsPane.locationScenarios)
+                        .accessibilityIdentifier("settings-place-scenarios")
+                    Label(app.tr("诊断信息", "Diagnostics"), systemImage: "stethoscope")
+                        .tag(SettingsPane.diagnostics)
+                        .accessibilityIdentifier("settings-diagnostics")
                 }
 
                 Section {
-                    Toggle(
-                        app.tr("打开 XDial 后自动连接", "Connect when XDial opens"),
-                        isOn: $app.connectOnOpenEnabled
-                    )
-                    .accessibilityIdentifier("settings-connect-on-open")
-                    Toggle(
-                        app.tr("掉线后自动重连", "Reconnect after a drop"),
-                        isOn: $app.autoReconnectEnabled
-                    )
-                    Toggle(
-                        app.tr("换网络后自动连回", "Reconnect when the network changes"),
-                        isOn: $app.systemOnDemandEnabled
-                    )
-                    .accessibilityIdentifier("system-on-demand-reconnect")
-                    Toggle(
-                        app.tr("在灵动岛和锁屏显示", "Show in Dynamic Island and Lock Screen"),
-                        isOn: Binding(
-                            get: { showsLiveActivity },
-                            set: {
-                                showsLiveActivity = $0
-                                app.cloudPreferencesDidChange()
-                            }
-                        )
-                    )
-                    .onChange(of: showsLiveActivity) { _, _ in
-                        location.reconcile()
-                        MobileAppRuntime.connectionActivity?.preferenceChanged()
-                    }
-                    .accessibilityIdentifier("settings-live-activity")
-                    Toggle(isOn: $updatesBackgroundSpeed) {
-                        Text(app.tr("在后台持续更新网络速度", "Keep network speed updated in the background"))
-                        Text(app.tr(
-                            "连接 VPN 时使用后台定位，尽量保持网速更新，可能增加耗电。无需设置地点场景。",
-                            "Uses background location while the VPN is connected to keep speeds updating when possible. This may use more battery. No saved places are needed."
-                        ))
-                    }
-                    .disabled(!showsLiveActivity)
-                    .onChange(of: updatesBackgroundSpeed) { _, _ in
-                        location.reconcile()
-                        MobileAppRuntime.connectionActivity?.refreshSampling()
-                    }
-                    .accessibilityIdentifier("settings-background-speed")
-                    if showsLiveActivity && updatesBackgroundSpeed && (location.authorization == .denied || location.authorization == .restricted) {
-                        Text(app.tr("后台网速需要定位权限。请在系统设置中允许 XDial 使用位置。", "To keep speeds updating in the background, allow location access for XDial in Settings."))
-                    }
-                    NavigationLink(app.tr("地点场景", "Location scenarios")) { LocationScenarioSettings() }
-                        .accessibilityIdentifier("settings-place-scenarios")
-                    if showsSystemOnDemandStatus {
-                        LabeledContent(app.tr("当前状态", "Status")) {
-                            Text(systemOnDemandStatusText)
-                                .accessibilityIdentifier("system-on-demand-status")
-                        }
+                    ForEach(ConfigSection.allCases) { section in
+                        Label(section.fullTitle(app), systemImage: section.symbol)
+                            .tag(SettingsPane.configuration(section))
+                            .accessibilityIdentifier(
+                                section == .lines ? "settings-advanced" : "settings-sidebar-\(section.rawValue)"
+                            )
                     }
                 } header: {
-                    Text(app.tr("连接", "Connection"))
-                } footer: {
+                    Text(app.tr("线路与规则", "Lines & Rules"))
+                }
+            }
+            .listStyle(.sidebar)
+            .tint(XDialTheme.sidebarSelection)
+            .navigationTitle(app.tr("设置", "Settings"))
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationSplitViewColumnWidth(min: 215, ideal: 235, max: 265)
+        } detail: {
+            NavigationStack {
+                splitDetailView
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button(app.tr("完成", "Done")) { dismiss() }
+                                .accessibilityIdentifier("settings-done")
+                        }
+                    }
+            }
+            .id(selectedPane ?? .general)
+        }
+        .navigationSplitViewStyle(.balanced)
+    }
+
+    @ViewBuilder
+    private var splitDetailView: some View {
+        switch selectedPane ?? .general {
+        case .general:
+            generalForm(embeddedInSplitView: true)
+                .navigationTitle(app.tr("通用", "General"))
+                .navigationBarTitleDisplayMode(.inline)
+        case .locationScenarios:
+            LocationScenarioSettings()
+        case .diagnostics:
+            diagnosticsDetailView
+        case .configuration(let section):
+            ConfigurationView(lockedSection: section)
+        }
+    }
+
+    private var diagnosticsDetailView: some View {
+        MobileDiagnosticsDetailView(
+            title: app.tr("诊断信息", "Diagnostics"),
+            shareTitle: app.tr("分享诊断", "Share diagnostics"),
+            copyTitle: app.tr("复制诊断", "Copy diagnostics"),
+            report: diagnosticReport
+        )
+        .task(id: diagnosticsTimelineRefreshKey) {
+            async let timeline = app.connectionTimelineSnapshot()
+            async let runtime = app.runtimeDiagnosticSummary()
+            timelineSnapshot = await timeline
+            runtimeDiagnosticSummary = await runtime
+        }
+    }
+
+    private func generalForm(embeddedInSplitView: Bool) -> some View {
+        let isPad = MobileDeviceCopy.isCurrentDevicePad
+        return Form {
+            Section {
+                CloudConfigurationSettings(sync: app.cloudSync, chinese: app.language == .zh)
+            } header: {
+                Text("iCloud").textCase(nil)
+            }
+            if let line = app.accountLine {
+                Section(app.tr("账号", "Account")) {
+                    Button {
+                        signInTarget = SettingsAccountTarget(id: line.id)
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "person.crop.circle.fill")
+                                .font(.title)
+                                .foregroundStyle(XDialTheme.accent)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(line.name.isEmpty
+                                     ? (app.hasCompanyPreset ? app.tr("公司 VPN", "Company VPN") : app.tr("VPN 账号", "VPN Account"))
+                                     : line.name)
+                                    .foregroundStyle(XDialTheme.ink)
+                                Text(app.accountIsIncomplete
+                                     ? app.tr("未登录", "Not signed in")
+                                     : line.vpnUsername)
+                                    .font(.subheadline)
+                                    .foregroundStyle(XDialTheme.inkSecondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(XDialTheme.inkTertiary)
+                        }
+                    }
+                    .accessibilityIdentifier("settings-account")
+                }
+            }
+
+            Section {
+                Toggle(
+                    app.tr("打开 XDial 后自动连接", "Connect when XDial opens"),
+                    isOn: $app.connectOnOpenEnabled
+                )
+                .accessibilityIdentifier("settings-connect-on-open")
+                Toggle(
+                    app.tr("掉线后自动重连", "Reconnect after a drop"),
+                    isOn: $app.autoReconnectEnabled
+                )
+                Toggle(
+                    app.tr("换网络后自动连回", "Reconnect when the network changes"),
+                    isOn: $app.systemOnDemandEnabled
+                )
+                .accessibilityIdentifier("system-on-demand-reconnect")
+                Toggle(
+                    MobileDeviceCopy.liveActivityToggleTitle(isChinese: app.language == .zh, isPad: isPad),
+                    isOn: Binding(
+                        get: { showsLiveActivity },
+                        set: {
+                            showsLiveActivity = $0
+                            app.cloudPreferencesDidChange()
+                        }
+                    )
+                )
+                .onChange(of: showsLiveActivity) { _, _ in
+                    location.reconcile()
+                    MobileAppRuntime.connectionActivity?.preferenceChanged()
+                }
+                .accessibilityIdentifier("settings-live-activity")
+                Toggle(isOn: $updatesBackgroundSpeed) {
+                    Text(app.tr("在后台持续更新网络速度", "Keep network speed updated in the background"))
                     Text(app.tr(
-                        "打开 XDial 时连接一次；手动断开后，切到后台再回来不会重新连接。开启「换网络后自动连回」后，首次连接遇到断网或超时，iOS 也会在网络恢复时按需重连。手动断开会取消。",
-                        "XDial connects once when it opens; after a manual disconnect, returning to it does not reconnect. With network-change reconnect enabled, iOS also retries on demand after an initial network failure. Disconnect manually to cancel."
+                        "连接 VPN 时使用后台定位，尽量保持网速更新，可能增加耗电。无需设置地点场景。",
+                        "Uses background location while the VPN is connected to keep speeds updating when possible. This may use more battery. No saved places are needed."
                     ))
                 }
-
-                Section(app.tr("通知", "Notifications")) {
-                    ConnectionNoticeSettings(chinese: app.language == .zh) {
-                        app.cloudPreferencesDidChange()
+                .disabled(!showsLiveActivity)
+                .onChange(of: updatesBackgroundSpeed) { _, _ in
+                    location.reconcile()
+                    MobileAppRuntime.connectionActivity?.refreshSampling()
+                }
+                .accessibilityIdentifier("settings-background-speed")
+                if showsLiveActivity && updatesBackgroundSpeed && (location.authorization == .denied || location.authorization == .restricted) {
+                    Text(app.tr("后台网速需要定位权限。请在系统设置中允许 XDial 使用位置。", "To keep speeds updating in the background, allow location access for XDial in Settings."))
+                }
+                if !embeddedInSplitView {
+                    NavigationLink(app.tr("地点场景", "Location scenarios")) { LocationScenarioSettings() }
+                        .accessibilityIdentifier("settings-place-scenarios")
+                }
+                if showsSystemOnDemandStatus {
+                    LabeledContent(app.tr("当前状态", "Status")) {
+                        Text(systemOnDemandStatusText)
+                            .accessibilityIdentifier("system-on-demand-status")
                     }
                 }
+            } header: {
+                Text(app.tr("连接", "Connection"))
+            } footer: {
+                Text(MobileDeviceCopy.connectionFooter(isChinese: app.language == .zh, isPad: isPad))
+            }
 
-                Section {
+            Section(app.tr("通知", "Notifications")) {
+                ConnectionNoticeSettings(chinese: app.language == .zh) {
+                    app.cloudPreferencesDidChange()
+                }
+            }
+
+            Section {
+                if !embeddedInSplitView {
                     NavigationLink {
                         ConfigurationView()
                     } label: {
                         Label(app.tr("线路与规则", "Lines & Rules"), systemImage: "slider.horizontal.3")
                     }
                     .accessibilityIdentifier("settings-advanced")
-
-                    Button {
-                        prepareExport()
-                    } label: {
-                        Label(app.tr("导出配置", "Export Configuration"), systemImage: "square.and.arrow.up")
-                    }
-
-                    Button {
-                        isImporting = true
-                    } label: {
-                        Label(app.tr("导入配置", "Import Configuration"), systemImage: "square.and.arrow.down")
-                    }
-                    .disabled(app.hasActiveTunnel || app.isBusy)
-                } header: {
-                    Text(app.tr("高级", "Advanced"))
-                } footer: {
-                    Text(app.tr(
-                        "一般不用改。导出的文件不含账号和密码。",
-                        "You rarely need these. Exports never include accounts or passwords."
-                    ))
                 }
 
-                Section(app.tr("帮助", "Help")) {
+                Button {
+                    prepareExport()
+                } label: {
+                    Label(app.tr("导出配置", "Export Configuration"), systemImage: "square.and.arrow.up")
+                }
+
+                Button {
+                    isImporting = true
+                } label: {
+                    Label(app.tr("导入配置", "Import Configuration"), systemImage: "square.and.arrow.down")
+                }
+                .disabled(app.hasActiveTunnel || app.isBusy)
+            } header: {
+                Text(app.tr("高级", "Advanced"))
+            } footer: {
+                Text(app.tr(
+                    "一般不用改。导出的文件不含账号和密码。",
+                    "You rarely need these. Exports never include accounts or passwords."
+                ))
+            }
+
+            Section(app.tr("帮助", "Help")) {
+                if !embeddedInSplitView {
                     NavigationLink {
-                        MobileDiagnosticsDetailView(
-                            title: app.tr("诊断信息", "Diagnostics"),
-                            shareTitle: app.tr("分享诊断", "Share diagnostics"),
-                            report: diagnosticReport
-                        )
-                        .task(id: diagnosticsTimelineRefreshKey) {
-                            async let timeline = app.connectionTimelineSnapshot()
-                            async let runtime = app.runtimeDiagnosticSummary()
-                            timelineSnapshot = await timeline
-                            runtimeDiagnosticSummary = await runtime
-                        }
+                        diagnosticsDetailView
                     } label: {
                         Label(app.tr("诊断信息", "Diagnostics"), systemImage: "stethoscope")
                     }
                     .accessibilityIdentifier("settings-diagnostics")
-
-                    Button {
-                        showingDataUseNotice = true
-                    } label: {
-                        Label(app.tr("数据使用说明", "How XDial Uses Data"), systemImage: "hand.raised")
-                    }
-                    .accessibilityIdentifier("settings-data-use")
-                    if let url = DataUseNoticeView.privacyPolicyURL {
-                        Link(destination: url) {
-                            Label(app.tr("隐私政策", "Privacy Policy"), systemImage: "doc.text")
-                        }
-                        .accessibilityIdentifier("settings-privacy-policy")
-                    }
-
-                    Picker(selection: $app.language) {
-                        Text("简体中文").tag(Lang.zh)
-                        Text("English").tag(Lang.en)
-                    } label: {
-                        Label(app.tr("语言", "Language"), systemImage: "globe")
-                    }
-
-                    LabeledContent {
-                        Text(version)
-                    } label: {
-                        Label(app.tr("版本", "Version"), systemImage: "info.circle")
-                    }
                 }
 
-                Section {
-                    if app.helperInstalled {
-                        Button(role: .destructive) {
-                            isConfirmingProfileRemoval = true
-                        } label: {
-                            Label(app.tr("移除系统 VPN 配置", "Remove System VPN Profile"), systemImage: "trash")
-                        }
-                        .disabled(app.hasActiveTunnel || app.isBusy)
+                Button {
+                    showingDataUseNotice = true
+                } label: {
+                    Label(app.tr("数据使用说明", "How XDial Uses Data"), systemImage: "hand.raised")
+                }
+                .accessibilityIdentifier("settings-data-use")
+                if let url = DataUseNoticeView.privacyPolicyURL {
+                    Link(destination: url) {
+                        Label(app.tr("隐私政策", "Privacy Policy"), systemImage: "doc.text")
                     }
+                    .accessibilityIdentifier("settings-privacy-policy")
+                }
+
+                Picker(selection: $app.language) {
+                    Text("简体中文").tag(Lang.zh)
+                    Text("English").tag(Lang.en)
+                } label: {
+                    Label(app.tr("语言", "Language"), systemImage: "globe")
+                }
+
+                LabeledContent {
+                    Text(version)
+                } label: {
+                    Label(app.tr("版本", "Version"), systemImage: "info.circle")
+                }
+            }
+
+            Section {
+                if app.helperInstalled {
                     Button(role: .destructive) {
-                        isConfirmingReset = true
+                        isConfirmingProfileRemoval = true
                     } label: {
-                        Label(app.tr("恢复默认配置", "Restore Default Configuration"), systemImage: "arrow.counterclockwise")
+                        Label(app.tr("移除系统 VPN 配置", "Remove System VPN Profile"), systemImage: "trash")
                     }
                     .disabled(app.hasActiveTunnel || app.isBusy)
-                } footer: {
+                    .confirmationDialog(
+                        app.tr("移除系统 VPN 配置？", "Remove the system VPN profile?"),
+                        isPresented: $isConfirmingProfileRemoval,
+                        titleVisibility: .visible
+                    ) {
+                        Button(app.tr("移除", "Remove"), role: .destructive) {
+                            removeSystemProfile()
+                        }
+                        Button(app.tr("取消", "Cancel"), role: .cancel) {}
+                    } message: {
+                        Text(MobileDeviceCopy.removeSystemProfileMessage(isChinese: app.language == .zh, isPad: isPad))
+                    }
+                }
+                Button(role: .destructive) {
+                    isConfirmingReset = true
+                } label: {
+                    Label(app.tr("恢复默认配置", "Restore Default Configuration"), systemImage: "arrow.counterclockwise")
+                }
+                .disabled(app.hasActiveTunnel || app.isBusy)
+                .confirmationDialog(
+                    app.tr("恢复默认配置？", "Restore the default configuration?"),
+                    isPresented: $isConfirmingReset,
+                    titleVisibility: .visible
+                ) {
+                    Button(app.tr("恢复默认", "Restore Defaults"), role: .destructive) {
+                        resetConfiguration()
+                    }
+                    Button(app.tr("取消", "Cancel"), role: .cancel) {}
+                } message: {
                     Text(app.hasCompanyPreset ? app.tr(
-                        "恢复默认会回到公司预置的线路和场景，账号需要重新登录。连接期间不可用。",
-                        "Restoring returns to the company's lines and scenarios; you will sign in again. Unavailable while connected."
+                        "线路、规则和场景会回到公司默认配置，当前配置不会保留。",
+                        "Lines, rules and scenarios return to the company defaults. The current configuration is not kept."
                     ) : app.tr(
-                        "恢复默认会清空线路、规则和场景。连接期间不可用。",
-                        "Restoring clears lines, rules and scenarios. Unavailable while connected."
+                        "线路、规则和场景会被清空，当前配置不会保留。",
+                        "Lines, rules and scenarios are cleared. The current configuration is not kept."
                     ))
                 }
-            }
-            .xdialGroupedBackground()
-            .navigationTitle(app.tr("设置", "Settings"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(app.tr("完成", "Done")) { dismiss() }
-                        .accessibilityIdentifier("settings-done")
-                }
-            }
-            .sheet(item: $signInTarget) { target in
-                SignInSheet(lineID: target.id)
-                    .environmentObject(app)
-            }
-            .fileExporter(
-                isPresented: $isExporting,
-                document: exportDocument,
-                contentType: .json,
-                defaultFilename: "XDial-configuration"
-            ) { result in
-                if case .failure(let error) = result {
-                    showError(app.tr("导出失败", "Export failed"), error: error)
-                }
-                exportDocument = nil
-            }
-            .fileImporter(isPresented: $isImporting, allowedContentTypes: [.json]) { result in
-                handleImport(result)
-            }
-            .sheet(isPresented: $showingDataUseNotice) {
-                DataUseNoticeView(mode: .review).environmentObject(app)
-            }
-            .task {
-                // 设置页弹出的动画还没结束时，系统会忽略再弹出的文件选择。
-                guard let startsImport, startsImport.wrappedValue else { return }
-                startsImport.wrappedValue = false
-                guard !app.hasActiveTunnel else { return }
-                try? await Task.sleep(for: .milliseconds(600))
-                isImporting = true
-            }
-            .confirmationDialog(
-                app.tr("恢复默认配置？", "Restore the default configuration?"),
-                isPresented: $isConfirmingReset,
-                titleVisibility: .visible
-            ) {
-                Button(app.tr("恢复默认", "Restore Defaults"), role: .destructive) {
-                    resetConfiguration()
-                }
-                Button(app.tr("取消", "Cancel"), role: .cancel) {}
-            } message: {
+            } footer: {
                 Text(app.hasCompanyPreset ? app.tr(
-                    "线路、规则和场景会回到公司默认配置，当前配置不会保留。",
-                    "Lines, rules and scenarios return to the company defaults. The current configuration is not kept."
+                    "恢复默认会回到公司预置的线路和场景，账号需要重新登录。连接期间不可用。",
+                    "Restoring returns to the company's lines and scenarios; you will sign in again. Unavailable while connected."
                 ) : app.tr(
-                    "线路、规则和场景会被清空，当前配置不会保留。",
-                    "Lines, rules and scenarios are cleared. The current configuration is not kept."
+                    "恢复默认会清空线路、规则和场景。连接期间不可用。",
+                    "Restoring clears lines, rules and scenarios. Unavailable while connected."
                 ))
-            }
-            .confirmationDialog(
-                app.tr("移除系统 VPN 配置？", "Remove the system VPN profile?"),
-                isPresented: $isConfirmingProfileRemoval,
-                titleVisibility: .visible
-            ) {
-                Button(app.tr("移除", "Remove"), role: .destructive) {
-                    removeSystemProfile()
-                }
-                Button(app.tr("取消", "Cancel"), role: .cancel) {}
-            } message: {
-                Text(app.tr(
-                    "下次连接时系统会再问一次是否允许添加。XDial 里的配置和账号不受影响。",
-                    "iOS will ask for permission again on the next connection. Your XDial configuration and account are kept."
-                ))
-            }
-            .alert(item: $notice) { notice in
-                Alert(
-                    title: Text(notice.title),
-                    message: Text(notice.message),
-                    dismissButton: .default(Text(app.tr("好", "OK")))
-                )
             }
         }
-        .tint(XDialTheme.accent)
+        .xdialGroupedBackground()
     }
 
     private var version: String {
@@ -536,7 +630,9 @@ struct MobileSettingsView: View {
 private struct MobileDiagnosticsDetailView: View {
     let title: String
     let shareTitle: String
+    let copyTitle: String
     let report: String
+    @State private var copied = false
 
     var body: some View {
         ScrollView {
@@ -546,11 +642,20 @@ private struct MobileDiagnosticsDetailView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding()
         }
+        .xdialGroupedBackground()
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ShareLink(item: report, subject: Text("XDial Diagnostics")) {
-                Label(shareTitle, systemImage: "square.and.arrow.up")
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    UIPasteboard.general.string = report
+                    copied = true
+                } label: {
+                    Label(copyTitle, systemImage: copied ? "checkmark" : "doc.on.doc")
+                }
+                ShareLink(item: report, subject: Text("XDial Diagnostics")) {
+                    Label(shareTitle, systemImage: "square.and.arrow.up")
+                }
             }
         }
     }

@@ -57,6 +57,8 @@ struct DataUseNoticeView: View {
                     }
                 }
                 .padding(24)
+                .frame(maxWidth: HomeLayout.readableSheetMaxWidth, alignment: .leading)
+                .frame(maxWidth: .infinity)
             }
             .safeAreaInset(edge: .bottom) {
                 if mode == .firstUse {
@@ -70,8 +72,10 @@ struct DataUseNoticeView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(XDialTheme.accent)
+                    .frame(maxWidth: 420)
+                    .frame(maxWidth: .infinity)
                     .padding(.horizontal, 24)
-                    .padding(.bottom, 12)
+                    .padding(.vertical, 12)
                     .background(.bar)
                     .accessibilityIdentifier("data-use-accept")
                 }
@@ -97,7 +101,11 @@ struct DataUseNoticeView: View {
     }
 
     private var sections: [Section] {
-        DataUseNotice.sections(isChinese: app.language == .zh, companyPreset: app.hasCompanyPreset)
+        DataUseNotice.sections(
+            isChinese: app.language == .zh,
+            companyPreset: app.hasCompanyPreset,
+            isPad: MobileDeviceCopy.isCurrentDevicePad
+        )
             .map { Section(title: $0.title, symbol: $0.symbol, points: $0.points) }
     }
 }
@@ -110,7 +118,7 @@ enum DataUseNotice {
         let points: [String]
     }
 
-    static func sections(isChinese zh: Bool, companyPreset: Bool) -> [Section] {
+    static func sections(isChinese zh: Bool, companyPreset: Bool, isPad: Bool = false) -> [Section] {
         func t(_ chinese: String, _ english: String) -> String { zh ? chinese : english }
         var services = [
             t("域名解析：连接期间，这台设备的域名查询以未加密方式发往 Cloudflare 公共 DNS（1.1.1.1）；使用 AnyConnect 线路时改发给该 VPN 提供的 DNS，Tailscale 内的名称由 Tailscale 解析。",
@@ -148,7 +156,7 @@ enum DataUseNotice {
                   "With an AnyConnect line, XDial sends your VPN server the device name, network interface address and a device identifier derived from them, as that protocol requires; with a Tailscale line, the device name is sent to Tailscale's servers."),
             ]),
             Section(title: t("自动访问的公共服务", "Public services XDial contacts"), symbol: "network", points: services),
-            Section(title: t("数据存储与同步", "Storage and sync"), symbol: "iphone", points: [
+            Section(title: t("数据存储与同步", "Storage and sync"), symbol: MobileDeviceCopy.storageSectionSymbol(isPad: isPad), points: [
                 t("iCloud 同步默认开启。确认本说明后，配置、已保存的 Wi-Fi 匹配规则、偏好、VPN 密码和订阅地址会同步到你的私人 iCloud，供同一 Apple 账号的设备使用。你可以在继续前或之后的设置中关闭同步。",
                   "iCloud Sync is on by default. After you confirm this notice, XDial syncs configuration, saved Wi-Fi matching rules, preferences, VPN passwords and subscription URLs to your private iCloud for devices using the same Apple Account. You can turn sync off before continuing or later in Settings."),
                 t("Wi-Fi 名称仅在本机匹配。若启用地点场景，连接 VPN 时会在后台比对已保存地点。若启用后台网速，XDial 会使用后台定位来持续采样网速。坐标仅用于本机匹配，不随配置导出。",

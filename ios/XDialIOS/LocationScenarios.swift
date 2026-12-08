@@ -278,6 +278,7 @@ struct LocationScenarioSettings: View {
                 }
             }
         }
+        .xdialGroupedBackground()
         .navigationTitle(app.tr("地点场景", "Location scenarios"))
         .onDisappear { location.cancelSave() }
     }
