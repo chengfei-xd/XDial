@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 struct MobileSettingsView: View {
     @EnvironmentObject private var app: AppState
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     /// 为 true 时，打开后直接弹出「导入配置」并复位。用绑定读取弹出时的当前值。
     var startsImport: Binding<Bool>? = nil
 
@@ -17,25 +18,41 @@ struct MobileSettingsView: View {
     @State private var isConfirmingProfileRemoval = false
     @State private var notice: SettingsNotice?
     @State private var signInTarget: SettingsAccountTarget?
-    @State private var selectedPane: SettingsPane? = .general
-    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var path: [SettingsPane] = []
+    @State private var configurationSection: ConfigSection = .lines
+    @State private var sidebarVisible = true
+    @State private var navigationReset = 0
     @AppStorage(ConnectionActivityController.preferenceKey) private var showsLiveActivity = true
     @AppStorage(ConnectionActivityController.backgroundSpeedKey) private var updatesBackgroundSpeed = false
     @Environment(\.dismiss) private var dismiss
 
     private enum SettingsPane: Hashable {
-        case general
         case locationScenarios
         case diagnostics
-        case configuration(ConfigSection)
+        case configuration
     }
 
     var body: some View {
         GeometryReader { proxy in
-            if HomeLayout.usesSplitSettings(sheetWidth: proxy.size.width) {
-                splitSettings
-            } else {
-                compactSettings
+            let supportsSidebar = HomeLayout.usesSplitSettings(
+                sheetWidth: proxy.size.width,
+                horizontalSizeClass: horizontalSizeClass,
+                isPad: MobileDeviceCopy.isCurrentDevicePad
+            )
+            let showsSidebar = supportsSidebar && sidebarVisible
+            HStack(spacing: 0) {
+                if showsSidebar {
+                    settingsSidebar
+                        .frame(width: 235)
+                    Divider()
+                } else if supportsSidebar {
+                    sidebarToggle
+                        .padding(8)
+                        .frame(maxHeight: .infinity, alignment: .top)
+                    Divider()
+                }
+                settingsNavigation(showsSidebar: showsSidebar)
+                    .id(navigationReset)
             }
         }
         .sheet(item: $signInTarget) { target in
@@ -79,80 +96,107 @@ struct MobileSettingsView: View {
         .tint(XDialTheme.accent)
     }
 
-    private var compactSettings: some View {
-        NavigationStack {
-            generalForm(embeddedInSplitView: false)
-                .navigationTitle(app.tr("设置", "Settings"))
+    private func settingsNavigation(showsSidebar: Bool) -> some View {
+        NavigationStack(path: $path) {
+            generalForm(embeddedInSplitView: showsSidebar)
+                .navigationTitle(showsSidebar ? app.tr("通用", "General") : app.tr("设置", "Settings"))
                 .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button(app.tr("完成", "Done")) { dismiss() }
-                            .accessibilityIdentifier("settings-done")
-                    }
+                .toolbar { settingsToolbar }
+                .navigationDestination(for: SettingsPane.self) { pane in
+                    settingsDestination(pane, showsSidebar: showsSidebar)
+                        .toolbar { settingsToolbar }
                 }
         }
     }
 
-    private var splitSettings: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
-            List(selection: $selectedPane) {
-                Section {
-                    Label(app.tr("通用", "General"), systemImage: "gearshape")
-                        .tag(SettingsPane.general)
-                        .accessibilityIdentifier("settings-sidebar-general")
-                    Label(app.tr("地点场景", "Location scenarios"), systemImage: "mappin.and.ellipse")
-                        .tag(SettingsPane.locationScenarios)
-                        .accessibilityIdentifier("settings-place-scenarios")
-                    Label(app.tr("诊断信息", "Diagnostics"), systemImage: "stethoscope")
-                        .tag(SettingsPane.diagnostics)
-                        .accessibilityIdentifier("settings-diagnostics")
-                }
-
-                Section {
-                    ForEach(ConfigSection.allCases) { section in
-                        Label(section.fullTitle(app), systemImage: section.symbol)
-                            .tag(SettingsPane.configuration(section))
-                            .accessibilityIdentifier(
-                                section == .lines ? "settings-advanced" : "settings-sidebar-\(section.rawValue)"
-                            )
-                    }
-                } header: {
-                    Text(app.tr("线路与规则", "Lines & Rules"))
-                }
-            }
-            .listStyle(.sidebar)
-            .tint(XDialTheme.sidebarSelection)
-            .navigationTitle(app.tr("设置", "Settings"))
-            .navigationBarTitleDisplayMode(.inline)
-            .navigationSplitViewColumnWidth(min: 215, ideal: 235, max: 265)
-        } detail: {
-            NavigationStack {
-                splitDetailView
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button(app.tr("完成", "Done")) { dismiss() }
-                                .accessibilityIdentifier("settings-done")
-                        }
-                    }
-            }
-            .id(selectedPane ?? .general)
+    private var settingsToolbar: some ToolbarContent {
+        ToolbarItem(placement: .confirmationAction) {
+            Button(app.tr("完成", "Done")) { dismiss() }
+                .accessibilityIdentifier("settings-done")
         }
-        .navigationSplitViewStyle(.balanced)
+    }
+
+    private var sidebarToggle: some View {
+        Button {
+            sidebarVisible.toggle()
+        } label: {
+            Label(
+                sidebarVisible ? app.tr("隐藏边栏", "Hide Sidebar") : app.tr("显示边栏", "Show Sidebar"),
+                systemImage: "sidebar.left"
+            )
+            .labelStyle(.iconOnly)
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .accessibilityIdentifier("settings-sidebar-toggle")
+    }
+
+    private var settingsSidebar: some View {
+        VStack(spacing: 0) {
+            sidebarToggle
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .padding(.horizontal, 12)
+            sidebarList
+        }
+        .background(XDialTheme.canvas)
+    }
+
+    private var sidebarList: some View {
+        List {
+            Section(app.tr("设置", "Settings")) {
+                sidebarRow(app.tr("通用", "General"), symbol: "gearshape", identifier: "settings-sidebar-general")
+                sidebarRow(
+                    app.tr("地点场景", "Location scenarios"), symbol: "mappin.and.ellipse",
+                    identifier: "settings-place-scenarios", pane: .locationScenarios
+                )
+                sidebarRow(
+                    app.tr("诊断信息", "Diagnostics"), symbol: "stethoscope",
+                    identifier: "settings-diagnostics", pane: .diagnostics
+                )
+            }
+            Section(app.tr("线路与规则", "Lines & Rules")) {
+                ForEach(ConfigSection.allCases) { section in
+                    sidebarRow(
+                        section.fullTitle(app), symbol: section.symbol,
+                        identifier: section == .lines ? "settings-advanced" : "settings-sidebar-\(section.rawValue)",
+                        pane: .configuration, section: section
+                    )
+                }
+            }
+        }
+        .listStyle(.sidebar)
+    }
+
+    private func sidebarRow(
+        _ title: String, symbol: String, identifier: String, pane: SettingsPane? = nil, section: ConfigSection? = nil
+    ) -> some View {
+        let selected = path.first == pane && (section == nil || section == configurationSection)
+        return Button {
+            guard !selected else { return }
+            if let section { configurationSection = section }
+            path = pane.map { [$0] } ?? []
+            navigationReset += 1
+        } label: {
+            Label(title, systemImage: symbol)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .foregroundStyle(selected ? Color.white : XDialTheme.ink)
+        }
+        .buttonStyle(.plain)
+        .listRowBackground(selected ? XDialTheme.sidebarSelection : Color.clear)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier(identifier)
     }
 
     @ViewBuilder
-    private var splitDetailView: some View {
-        switch selectedPane ?? .general {
-        case .general:
-            generalForm(embeddedInSplitView: true)
-                .navigationTitle(app.tr("通用", "General"))
-                .navigationBarTitleDisplayMode(.inline)
+    private func settingsDestination(_ pane: SettingsPane, showsSidebar: Bool) -> some View {
+        switch pane {
         case .locationScenarios:
             LocationScenarioSettings()
         case .diagnostics:
             diagnosticsDetailView
-        case .configuration(let section):
-            ConfigurationView(lockedSection: section)
+        case .configuration:
+            ConfigurationView(sectionSelection: $configurationSection, showsSectionPicker: !showsSidebar)
         }
     }
 
@@ -256,7 +300,7 @@ struct MobileSettingsView: View {
                     Text(app.tr("后台网速需要定位权限。请在系统设置中允许 XDial 使用位置。", "To keep speeds updating in the background, allow location access for XDial in Settings."))
                 }
                 if !embeddedInSplitView {
-                    NavigationLink(app.tr("地点场景", "Location scenarios")) { LocationScenarioSettings() }
+                    NavigationLink(app.tr("地点场景", "Location scenarios"), value: SettingsPane.locationScenarios)
                         .accessibilityIdentifier("settings-place-scenarios")
                 }
                 if showsSystemOnDemandStatus {
@@ -279,9 +323,7 @@ struct MobileSettingsView: View {
 
             Section {
                 if !embeddedInSplitView {
-                    NavigationLink {
-                        ConfigurationView()
-                    } label: {
+                    NavigationLink(value: SettingsPane.configuration) {
                         Label(app.tr("线路与规则", "Lines & Rules"), systemImage: "slider.horizontal.3")
                     }
                     .accessibilityIdentifier("settings-advanced")
@@ -310,9 +352,7 @@ struct MobileSettingsView: View {
 
             Section(app.tr("帮助", "Help")) {
                 if !embeddedInSplitView {
-                    NavigationLink {
-                        diagnosticsDetailView
-                    } label: {
+                    NavigationLink(value: SettingsPane.diagnostics) {
                         Label(app.tr("诊断信息", "Diagnostics"), systemImage: "stethoscope")
                     }
                     .accessibilityIdentifier("settings-diagnostics")
@@ -401,6 +441,7 @@ struct MobileSettingsView: View {
             }
         }
         .xdialGroupedBackground()
+        .accessibilityIdentifier("settings-general-form")
     }
 
     private var version: String {

@@ -56,12 +56,11 @@ final class iPadLayoutTests: XCTestCase {
     }
 
     func testSettingsSplitViewThresholdAdaptsBetweenCompactAndWideSheets() {
-        XCTAssertFalse(HomeLayout.usesSplitSettings(sheetWidth: 393))
-        XCTAssertFalse(HomeLayout.usesSplitSettings(sheetWidth: 540))
-        XCTAssertFalse(HomeLayout.usesSplitSettings(sheetWidth: 679))
-        XCTAssertTrue(HomeLayout.usesSplitSettings(sheetWidth: 680))
-        XCTAssertTrue(HomeLayout.usesSplitSettings(sheetWidth: 740))
-        XCTAssertTrue(HomeLayout.usesSplitSettings(sheetWidth: 920))
+        XCTAssertFalse(HomeLayout.usesSplitSettings(sheetWidth: 679, horizontalSizeClass: .regular, isPad: true))
+        XCTAssertTrue(HomeLayout.usesSplitSettings(sheetWidth: 680, horizontalSizeClass: .regular, isPad: true))
+        XCTAssertFalse(HomeLayout.usesSplitSettings(sheetWidth: 740, horizontalSizeClass: .compact, isPad: true))
+        XCTAssertFalse(HomeLayout.usesSplitSettings(sheetWidth: 852, horizontalSizeClass: .compact, isPad: false))
+        XCTAssertFalse(HomeLayout.usesSplitSettings(sheetWidth: 932, horizontalSizeClass: .regular, isPad: false))
     }
 
     func testDeviceCopyUsesPadSpecificTerminologyOnIPadAndPhoneOnIPhone() {

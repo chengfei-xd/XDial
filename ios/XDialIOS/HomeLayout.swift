@@ -20,8 +20,10 @@ struct HomeLayout: Equatable {
     /// 表单型弹层（登录等）的舒适最大宽度。
     static let compactFormMaxWidth: CGFloat = 520
 
-    static func usesSplitSettings(sheetWidth: CGFloat) -> Bool {
-        sheetWidth >= splitSettingsMinWidth
+    static func usesSplitSettings(
+        sheetWidth: CGFloat, horizontalSizeClass: UserInterfaceSizeClass?, isPad: Bool
+    ) -> Bool {
+        isPad && horizontalSizeClass == .regular && sheetWidth >= splitSettingsMinWidth
     }
 
     static func resolve(size: CGSize) -> HomeLayout {

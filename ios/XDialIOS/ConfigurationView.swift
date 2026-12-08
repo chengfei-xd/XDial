@@ -3,21 +3,22 @@ import UniformTypeIdentifiers
 
 struct ConfigurationView: View {
     @EnvironmentObject private var app: AppState
-    /// 由 iPad 侧栏传入时固定显示对应分区，隐藏顶部重复的分段选择器。
-    var lockedSection: ConfigSection? = nil
-    @State private var section: ConfigSection = .lines
+    var sectionSelection: Binding<ConfigSection>? = nil
+    var showsSectionPicker = true
+    @State private var localSection: ConfigSection = .lines
     @State private var showAddSubscription = false
     @State private var showCloudHostSetup = false
     @State private var editingLineID: String?
     @State private var refreshingSubscriptionIDs: Set<String> = []
     @State private var subscriptionErrors: [String: String] = [:]
 
-    private var activeSection: ConfigSection { lockedSection ?? section }
+    private var section: Binding<ConfigSection> { sectionSelection ?? $localSection }
+    private var activeSection: ConfigSection { section.wrappedValue }
 
     var body: some View {
         VStack(spacing: 0) {
-            if lockedSection == nil {
-                Picker("", selection: $section) {
+            if showsSectionPicker {
+                Picker("", selection: section) {
                     ForEach(ConfigSection.allCases) { item in
                         Text(item.title(app)).tag(item)
                     }
@@ -29,7 +30,7 @@ struct ConfigurationView: View {
             if app.hasPendingRuntimeChanges {
                 PendingRuntimeChangesBanner()
                     .padding(.horizontal)
-                    .padding(.top, lockedSection == nil ? 0 : 12)
+                    .padding(.top, showsSectionPicker ? 0 : 12)
                     .padding(.bottom, 8)
             }
 
@@ -41,7 +42,7 @@ struct ConfigurationView: View {
             }
         }
         .background(XDialTheme.canvas.ignoresSafeArea())
-        .navigationTitle(lockedSection?.fullTitle(app) ?? app.tr("线路与规则", "Lines & Rules"))
+        .navigationTitle(showsSectionPicker ? app.tr("线路与规则", "Lines & Rules") : activeSection.fullTitle(app))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
