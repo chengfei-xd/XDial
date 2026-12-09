@@ -13,6 +13,39 @@ enum XDialIdentity {
         default: "com.xd.xdial.ios.tunnel"
     )
 
+    /// App Group 共享容器里当前平台可写的目录。
+    ///
+    /// iOS 允许直接在 App Group 根目录创建文件和子目录；tvOS 真机沙盒禁止写入
+    /// App Group 根目录（`mkdir` 会触发 `operation not permitted`），只有系统
+    /// 自动建立的 `Library/Caches` 可由宿主 App 和 Packet Tunnel 扩展共享读写。
+    static func sharedWritableContainerURL(
+        appGroup: String = Self.appGroup,
+        fileManager: FileManager = .default
+    ) -> URL? {
+        guard let root = fileManager.containerURL(
+            forSecurityApplicationGroupIdentifier: appGroup
+        ) else {
+            return nil
+        }
+        return writableContainerURL(from: root)
+    }
+
+    static func writableContainerURL(
+        from containerRoot: URL,
+        isTVOS: Bool = defaultIsTVOS
+    ) -> URL {
+        guard isTVOS else { return containerRoot }
+        return containerRoot.appendingPathComponent("Library/Caches", isDirectory: true)
+    }
+
+    private static var defaultIsTVOS: Bool {
+        #if os(tvOS)
+        return true
+        #else
+        return false
+        #endif
+    }
+
     private static func value(forInfoKey key: String, default fallback: String) -> String {
         let configured = Bundle.main.object(forInfoDictionaryKey: key) as? String
         let trimmed = configured?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

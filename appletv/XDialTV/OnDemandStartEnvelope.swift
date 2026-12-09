@@ -32,6 +32,40 @@ struct OnDemandStartEnvelope: Codable, Equatable, Sendable {
         }
     }
 
+    /// Returns local file paths referenced by `route.rule_set` entries of `type == "local"`.
+    static func localRuleSetPaths(in configJSON: String) -> [String] {
+        guard let data = configJSON.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let route = object["route"] as? [String: Any],
+              let ruleSets = route["rule_set"] as? [[String: Any]] else {
+            return []
+        }
+        return ruleSets.compactMap { ruleSet in
+            guard (ruleSet["type"] as? String) == "local",
+                  let path = ruleSet["path"] as? String,
+                  !path.isEmpty else {
+                return nil
+            }
+            return path
+        }
+    }
+
+    /// Whether a start bundle must regenerate its config from `preparationProfile`
+    /// before starting sing-box (deferred cold-cache `"{}"`, or a cached local
+    /// rule-set file reclaimed from disk such as tvOS purging `Library/Caches`).
+    static func needsPreparation(
+        configJSON: String,
+        preparationProfile: String,
+        fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+    ) -> Bool {
+        guard !preparationProfile.isEmpty else { return false }
+        let trimmed = configJSON.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "{}" {
+            return true
+        }
+        return localRuleSetPaths(in: trimmed).contains { !fileExists($0) }
+    }
+
     let format: String
     let schemaVersion: Int
     let transport: String

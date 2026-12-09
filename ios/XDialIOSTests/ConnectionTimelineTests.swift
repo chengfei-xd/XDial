@@ -401,4 +401,129 @@ final class ConnectionTimelineTests: XCTestCase {
         XCTAssertFalse(report.contains("hk.private.example"))
         XCTAssertFalse(report.contains("s3cret-pass"))
     }
+
+    func testWritableContainerURLUsesLibraryCachesOnTVOSAndRootOnIOS() {
+        final class StubContainerFileManager: FileManager {
+            let stubbedURL: URL?
+            var requestedGroupIDs: [String] = []
+            init(stubbedURL: URL?) {
+                self.stubbedURL = stubbedURL
+                super.init()
+            }
+            override func containerURL(forSecurityApplicationGroupIdentifier groupIdentifier: String) -> URL? {
+                requestedGroupIDs.append(groupIdentifier)
+                return stubbedURL
+            }
+        }
+
+        let root = URL(fileURLWithPath: "/private/var/mobile/Containers/Shared/AppGroup/TEST-GROUP", isDirectory: true)
+        XCTAssertEqual(
+            XDialIdentity.writableContainerURL(from: root, isTVOS: true).path,
+            "/private/var/mobile/Containers/Shared/AppGroup/TEST-GROUP/Library/Caches"
+        )
+        XCTAssertEqual(
+            XDialIdentity.writableContainerURL(from: root, isTVOS: false).path,
+            "/private/var/mobile/Containers/Shared/AppGroup/TEST-GROUP"
+        )
+        XCTAssertEqual(
+            XDialIdentity.writableContainerURL(from: root).path,
+            "/private/var/mobile/Containers/Shared/AppGroup/TEST-GROUP"
+        )
+        let nilFM = StubContainerFileManager(stubbedURL: nil)
+        XCTAssertNil(
+            XDialIdentity.sharedWritableContainerURL(appGroup: "group.test", fileManager: nilFM)
+        )
+        XCTAssertEqual(nilFM.requestedGroupIDs, ["group.test"])
+
+        let okFM = StubContainerFileManager(stubbedURL: root)
+        XCTAssertEqual(
+            XDialIdentity.sharedWritableContainerURL(appGroup: "group.test", fileManager: okFM)?.path,
+            root.path
+        )
+        XCTAssertEqual(okFM.requestedGroupIDs, ["group.test"])
+    }
+
+    func testTVOSWritableContainerAllowsRuleSetsAndDiagnosticsWhenGroupRootIsReadOnly() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tvos-app-group-\(UUID().uuidString)", isDirectory: true)
+        let library = root.appendingPathComponent("Library", isDirectory: true)
+        let caches = library.appendingPathComponent("Caches", isDirectory: true)
+        try FileManager.default.createDirectory(at: caches, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: library.path)
+            try? FileManager.default.removeItem(at: root)
+        }
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: library.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: root.path)
+
+        var profile = Profile()
+        profile.lines = [Line(id: "direct", name: "Direct", type: "direct", enabled: true)]
+        profile.scenarios = [Scenario(id: "home", name: "Home", bindings: [], defaultLineID: "direct")]
+        profile.activeScenarioID = "home"
+        let profileJSON = try XCTUnwrap(String(data: try JSONEncoder().encode(profile), encoding: .utf8))
+
+        if geteuid() != 0 {
+            let rootResult = TunnelManager.generateStartSession(
+                profileJSON: profileJSON,
+                server: "",
+                basePath: root.path,
+                scenarioID: "home",
+                scenarioName: "Home"
+            )
+            guard case .failure(let rootError) = rootResult else {
+                XCTFail("expected read-only App Group root to fail config generation like real tvOS hardware")
+                return
+            }
+            XCTAssertTrue(
+                rootError.localizedDescription.contains("prepare local rule-set directory"),
+                "unexpected error: \(rootError.localizedDescription)"
+            )
+        }
+
+        let writableBase = XDialIdentity.writableContainerURL(from: root, isTVOS: true)
+        let tvResult = TunnelManager.generateStartSession(
+            profileJSON: profileJSON,
+            server: "",
+            basePath: writableBase.path,
+            scenarioID: "home",
+            scenarioName: "Home"
+        )
+        guard case .success(let session) = tvResult else {
+            XCTFail("expected Library/Caches basePath to succeed: \(tvResult)")
+            return
+        }
+        let ruleDir = writableBase.appendingPathComponent("xdial-rule-sets", isDirectory: true)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ruleDir.path))
+        let configObj = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(session.configJSON.utf8)) as? [String: Any]
+        )
+        let experimental = try XCTUnwrap(configObj["experimental"] as? [String: Any])
+        let cacheFile = try XCTUnwrap(experimental["cache_file"] as? [String: Any])
+        XCTAssertEqual(
+            cacheFile["path"] as? String,
+            writableBase.appendingPathComponent("cache.db").path
+        )
+
+        let diagnostics = writableBase.appendingPathComponent("Diagnostics", isDirectory: true)
+        let store = ConnectionTimelineStore(directory: diagnostics, writer: .tunnel)
+        store.beginSession("tv-session", markActive: true)
+        store.append(session: "tv-session", source: .tunnel, stage: "tunnel.engine_started")
+        store.flush()
+        XCTAssertEqual(store.snapshot().activeSessionID, "tv-session")
+        XCTAssertEqual(store.snapshot().sessions.first?.id, "tv-session")
+    }
+
+    func testConnectionTimelineRecreatesDirectoryAfterCachePurge() throws {
+        let store = ConnectionTimelineStore(directory: directory, writer: .app)
+        try FileManager.default.removeItem(at: directory)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+
+        store.beginSession("after-purge", markActive: false)
+        store.append(session: "after-purge", source: .app, stage: "app.start_requested")
+        store.flush()
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: directory.path))
+        XCTAssertEqual(store.snapshot().sessions.first?.id, "after-purge")
+    }
 }
