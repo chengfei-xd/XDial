@@ -2818,8 +2818,7 @@ final class TunnelManager: ObservableObject, TunnelManaging {
                 userInfo: [NSLocalizedDescriptionKey: "App Group UserDefaults 不可用(\(kAppGroupIdentifier))"])))
             return
         }
-        let basePath = FileManager.default
-            .containerURL(forSecurityApplicationGroupIdentifier: kAppGroupIdentifier)?.path ?? ""
+        let basePath = XDialIdentity.sharedWritableContainerURL(appGroup: kAppGroupIdentifier)?.path ?? ""
 
         let profileJSON: String
         let allowInsecure: Bool
@@ -2979,6 +2978,13 @@ final class TunnelManager: ObservableObject, TunnelManaging {
            let refreshJSON = String(data: refreshData, encoding: .utf8) {
             parameters[OnDemandStartEnvelope.ruleSetRefreshesParameterKey] = refreshJSON
         }
+        #if os(tvOS)
+        // tvOS 的共享规则缓存存放在系统可回收的 Library/Caches；随启动信封保留
+        // preparation_profile，缓存被系统回收后按需冷启动可在扩展内自愈重拉。
+        if !OnDemandStartEnvelope.localRuleSetPaths(in: configJSON).isEmpty {
+            parameters["preparation_profile"] = profileJSON
+        }
+        #endif
         guard configJSON.utf8.count <= kMaxNEConfigBytes else {
             return .failure(NSError(domain: "XDial", code: -5,
                 userInfo: [NSLocalizedDescriptionKey: "连接配置过大，无法安全启动"]))
@@ -3211,8 +3217,7 @@ final class TunnelManager: ObservableObject, TunnelManaging {
         policy: ScenarioAutoPolicy,
         keepingOthers: Bool
     ) async -> String? {
-        let basePath = FileManager.default
-            .containerURL(forSecurityApplicationGroupIdentifier: kAppGroupIdentifier)?.path ?? ""
+        let basePath = XDialIdentity.sharedWritableContainerURL(appGroup: kAppGroupIdentifier)?.path ?? ""
         guard !basePath.isEmpty, !inputs.isEmpty else { return nil }
         let buildID = scenarioCatalogBuildState.begin(policy: policy)
         let entries: [String: Data] = await withCheckedContinuation { continuation in

@@ -239,14 +239,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             // Complete cold-cache acquisition before installing any capture settings.
             // The same secure intent lets the OS retry while the host is suspended.
             guard self.isAttemptStarting(generation) else { return }
-            if !startBundle.preparationProfile.isEmpty {
+            if OnDemandStartEnvelope.needsPreparation(
+                configJSON: startBundle.configJSON,
+                preparationProfile: startBundle.preparationProfile
+            ) {
                 guard startBundle.preparationProfile.utf8.count <= OnDemandStartEnvelope.maxConfigBytes else {
                     self.failAttempt(generation, error: self.providerError(5, "连接配置过大"),
                         diagnosticStage: "preparation_failed")
                     return
                 }
-                let basePath = FileManager.default.containerURL(
-                    forSecurityApplicationGroupIdentifier: Self.appGroupID)?.path ?? ""
+                let basePath = XDialIdentity.sharedWritableContainerURL(appGroup: Self.appGroupID)?.path ?? ""
                 LibboxSetClientVersion(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
                 let result = LibboxGenerateNESessionResult(startBundle.preparationProfile, startBundle.server, basePath)!
                 guard self.isAttemptStarting(generation) else { return }
@@ -267,6 +269,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                     startBundle.anyConnectLineID = line["line_id"] as? String ?? ""
                     startBundle.anyConnectRuntimeIdentity = line["runtime_identity"] as? String ?? ""
                 }
+                startBundle.ruleSetRefreshesJSON = ""
                 if let refreshes = object["rule_set_refreshes"] as? [[String: Any]],
                    !refreshes.isEmpty,
                    let refreshData = try? JSONSerialization.data(withJSONObject: refreshes),

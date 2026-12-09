@@ -3559,8 +3559,7 @@ extension AppState {
               let planJSON = String(data: planData, encoding: .utf8) else { return nil }
         _ = BundledRuleSets.seedCache(
             for: candidate,
-            basePath: FileManager.default
-                .containerURL(forSecurityApplicationGroupIdentifier: XDialIdentity.appGroup)?.path ?? ""
+            basePath: XDialIdentity.sharedWritableContainerURL()?.path ?? ""
         )
         return ScenarioCatalogInput(
             scenarioID: scenarioID,

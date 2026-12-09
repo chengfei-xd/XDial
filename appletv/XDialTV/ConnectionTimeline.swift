@@ -249,8 +249,7 @@ final class ConnectionTimelineStore: @unchecked Sendable {
     }
 
     static func shared(appGroup: String, writer: ConnectionTimeline.Source) -> ConnectionTimelineStore? {
-        guard let directory = FileManager.default
-            .containerURL(forSecurityApplicationGroupIdentifier: appGroup)?
+        guard let directory = XDialIdentity.sharedWritableContainerURL(appGroup: appGroup)?
             .appendingPathComponent("Diagnostics", isDirectory: true) else { return nil }
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return ConnectionTimelineStore(directory: directory, writer: writer)
@@ -390,7 +389,11 @@ final class ConnectionTimelineStore: @unchecked Sendable {
         change(&file)
         Self.enforceLimits(&file)
         guard let data = try? JSONEncoder().encode(file) else { return }
-        try? data.write(to: url(for: writer), options: .atomic)
+        if (try? data.write(to: url(for: writer), options: .atomic)) == nil {
+            // tvOS 可能在低存储时清理 Library/Caches 下的子目录；写入失败时重建目录再试一次。
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try? data.write(to: url(for: writer), options: .atomic)
+        }
     }
 
     private func mergedSnapshot() -> ConnectionTimeline.File {

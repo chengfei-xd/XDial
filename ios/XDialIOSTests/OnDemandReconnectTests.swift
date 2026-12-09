@@ -298,4 +298,52 @@ final class OnDemandReconnectTests: XCTestCase {
         AppUpdateRecoveryMarker.clear(defaults: defaults)
         XCTAssertFalse(AppUpdateRecoveryMarker.isPending(defaults: defaults, now: now))
     }
+
+    func testNeedsPreparationDetectsDeferredConfigAndPurgedLocalRuleSets() {
+        let localA = "/private/var/mobile/Containers/Shared/AppGroup/TEST/Library/Caches/xdial-rule-sets/a.srs"
+        let localB = "/private/var/mobile/Containers/Shared/AppGroup/TEST/Library/Caches/xdial-rule-sets/b.srs"
+        let configWithLocalRules = """
+        {
+          "route": {
+            "rule_set": [
+              {"tag": "rs-a", "type": "local", "format": "binary", "path": "\(localA)"},
+              {"tag": "rs-inline", "type": "inline", "rules": []},
+              {"tag": "rs-b", "type": "local", "format": "binary", "path": "\(localB)"}
+            ]
+          }
+        }
+        """
+        let configWithoutLocalRules = """
+        {"route": {"final": "direct"}}
+        """
+
+        XCTAssertEqual(OnDemandStartEnvelope.localRuleSetPaths(in: configWithLocalRules), [localA, localB])
+        XCTAssertEqual(OnDemandStartEnvelope.localRuleSetPaths(in: configWithoutLocalRules), [])
+
+        XCTAssertFalse(OnDemandStartEnvelope.needsPreparation(
+            configJSON: "{}",
+            preparationProfile: "",
+            fileExists: { _ in false }
+        ))
+        XCTAssertTrue(OnDemandStartEnvelope.needsPreparation(
+            configJSON: "{}",
+            preparationProfile: "{\"lines\":[]}",
+            fileExists: { _ in true }
+        ))
+        XCTAssertFalse(OnDemandStartEnvelope.needsPreparation(
+            configJSON: configWithLocalRules,
+            preparationProfile: "{\"lines\":[]}",
+            fileExists: { _ in true }
+        ))
+        XCTAssertTrue(OnDemandStartEnvelope.needsPreparation(
+            configJSON: configWithLocalRules,
+            preparationProfile: "{\"lines\":[]}",
+            fileExists: { $0 == localA }
+        ))
+        XCTAssertFalse(OnDemandStartEnvelope.needsPreparation(
+            configJSON: configWithoutLocalRules,
+            preparationProfile: "{\"lines\":[]}",
+            fileExists: { _ in false }
+        ))
+    }
 }
