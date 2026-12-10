@@ -54,6 +54,8 @@ type Engine struct {
 	// detectDataPlaneUnderlay 可注入，确保单测能证明不兼容 Underlay 在任何线路启动前
 	// 被拒绝。零值回落到平台实现。
 	detectDataPlaneUnderlay func(context.Context) (string, error)
+	// reconnectDelay 可注入，零值按 2^attempt 秒退避；单测可避免真实等待。
+	reconnectDelay func(attempt int) time.Duration
 
 	// 周期 DNS 自愈的句柄（见 StartDNSSelfHeal）。Close 时取消并等它真正退出。
 	dnsSelfHealCancel context.CancelFunc
@@ -231,6 +233,10 @@ func (e *Engine) connect(ctx context.Context, profile *config.Profile) {
 }
 
 func (e *Engine) connectInternal(ctx context.Context, profile *config.Profile) error {
+	return e.connectInternalWithMode(ctx, profile, false)
+}
+
+func (e *Engine) connectInternalWithMode(ctx context.Context, profile *config.Profile, isRecovery bool) error {
 	// D34 的入口能力检查必须是本次连接的第一个外部动作。AnyConnect 虽然不改系统
 	// 路由，但它会发起认证并持有会话；已知无法密封的入口不该先建立任何 Line。
 	underlayInterface, err := e.snapshotDataPlaneUnderlay(ctx)
@@ -254,13 +260,19 @@ func (e *Engine) connectInternal(ctx context.Context, profile *config.Profile) e
 			return fmt.Errorf("AnyConnect 用户名或密码未填写")
 		}
 
-		slog.Info("connecting to VPN", "server", vpnLine.VPNServer)
-		vpnInfo, err := e.vpn.Connect(VPNConfig{
+		slog.Info("connecting to VPN", "server", vpnLine.VPNServer, "recovery", isRecovery)
+		vpnCfg := VPNConfig{
 			Server:        vpnLine.VPNServer,
 			Username:      vpnLine.VPNUsername,
 			Password:      vpnLine.VPNPassword,
 			AllowInsecure: vpnLine.AllowInsecure,
-		})
+		}
+		var vpnInfo *VPNInfo
+		if isRecovery {
+			vpnInfo, err = e.vpn.Reconnect(vpnCfg)
+		} else {
+			vpnInfo, err = e.vpn.Connect(vpnCfg)
+		}
 		if err != nil {
 			return fmt.Errorf("%s", humanizeVPNError(err, vpnLine.VPNServer))
 		}
@@ -562,6 +574,9 @@ func (e *Engine) monitorVPN(closeCh chan struct{}) {
 
 	if e.reconnectCount >= maxReconnectAttempts {
 		slog.Error("giving up reconnect", "attempts", e.reconnectCount)
+		if e.vpn != nil {
+			e.vpn.Disconnect()
+		}
 		if e.callback != nil {
 			e.callback.OnError(2, "AnyConnect 多次重连失败，已停止重试")
 		}
@@ -570,6 +585,9 @@ func (e *Engine) monitorVPN(closeCh chan struct{}) {
 		return
 	}
 
+	if e.vpn != nil {
+		e.vpn.DisconnectTransport()
+	}
 	e.reconnectCount++
 	attempt := e.reconnectCount
 	e.setStatus(StatusReconnecting)
@@ -584,6 +602,9 @@ func (e *Engine) monitorVPN(closeCh chan struct{}) {
 
 func (e *Engine) reconnect(ctx context.Context, profile *config.Profile, attempt int) {
 	delay := time.Duration(1<<attempt) * time.Second
+	if e.reconnectDelay != nil {
+		delay = e.reconnectDelay(attempt)
+	}
 	slog.Info("reconnecting VPN", "attempt", attempt, "max", maxReconnectAttempts, "delay", delay)
 
 	if e.callback != nil {
@@ -609,9 +630,12 @@ func (e *Engine) reconnect(ctx context.Context, profile *config.Profile, attempt
 	e.setStatus(StatusConnecting)
 	e.mu.Unlock()
 
-	if err := e.connectInternal(ctx, profile); err != nil {
+	if err := e.connectInternalWithMode(ctx, profile, true); err != nil {
 		e.mu.Lock()
 		if e.status == StatusConnecting {
+			if e.vpn != nil {
+				e.vpn.Disconnect()
+			}
 			slog.Error("reconnect failed", "attempt", attempt, "err", err)
 			if e.callback != nil {
 				e.callback.OnError(2, "AnyConnect 重连失败："+err.Error())

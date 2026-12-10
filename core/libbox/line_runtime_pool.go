@@ -550,7 +550,7 @@ func (c *anyConnectRuntimeCapability) stop() {
 		if bridge != nil {
 			bridge.Close()
 		}
-		if (bridge != nil || cSess != nil) && c.vpn != nil {
+		if (bridge != nil || cSess != nil || recovery != nil) && c.vpn != nil {
 			c.vpn.Disconnect()
 		}
 	})

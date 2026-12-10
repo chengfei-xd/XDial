@@ -64,6 +64,29 @@ type vpnClient interface {
 	Disconnect()
 }
 
+type vpnReconnectClient interface {
+	Reconnect(cfg engine.VPNConfig) (*engine.VPNInfo, error)
+	DisconnectTransport()
+}
+
+func reconnectVPNClient(client vpnClient, cfg engine.VPNConfig) (*engine.VPNInfo, error) {
+	if reconnector, ok := client.(vpnReconnectClient); ok {
+		return reconnector.Reconnect(cfg)
+	}
+	return client.Connect(cfg)
+}
+
+func disconnectVPNTransport(client vpnClient) {
+	if client == nil {
+		return
+	}
+	if reconnector, ok := client.(vpnReconnectClient); ok {
+		reconnector.DisconnectTransport()
+		return
+	}
+	client.Disconnect()
+}
+
 // DetectUnderlayInterface 返回宿主操作系统当前默认路由已经选定的接口。
 // 调用方只能把这个结果与同一时刻的完整接口快照一起转交给 sing-box，不能按名称、
 // 类型或产品重写。放在 libbox 门面是为了让 macOS App 与旧桌面引擎复用同一份
@@ -3257,7 +3280,7 @@ func (l *Libbox) monitorSession(generation uint64, cSess *session.ConnSession) {
 	// same data-plane generation.
 	bridge.Close()
 	if l.vpn != nil {
-		l.vpn.Disconnect()
+		disconnectVPNTransport(l.vpn)
 	}
 
 	reconnected := l.reconnectAnyConnect(
@@ -3268,7 +3291,13 @@ func (l *Libbox) monitorSession(generation uint64, cSess *session.ConnSession) {
 		config,
 	)
 	l.runtimeUsers.Done()
-	if reconnected || runtimeCtx.Err() != nil {
+	if reconnected {
+		return
+	}
+	if l.vpn != nil {
+		l.vpn.Disconnect()
+	}
+	if runtimeCtx.Err() != nil {
 		return
 	}
 
@@ -3308,28 +3337,35 @@ func (l *Libbox) reconnectAnyConnect(
 			maxAnyConnectReconnectAttempts,
 		))
 
-		vpnInfo, err := l.vpn.Connect(config)
+		vpnInfo, err := reconnectVPNClient(l.vpn, config)
 		if err != nil {
-			l.vpn.Disconnect()
-			budget.settle()
+			if !budget.settle() {
+				disconnectVPNTransport(l.vpn)
+				continue
+			}
+			if engine.IsAnyConnectAuthError(err) {
+				l.vpn.Disconnect()
+				return false
+			}
+			disconnectVPNTransport(l.vpn)
 			continue
 		}
 		dnsServers := anyConnectDNSServers(vpnInfo.DNS)
 		if len(dnsServers) == 0 {
-			l.vpn.Disconnect()
+			disconnectVPNTransport(l.vpn)
 			budget.settle()
 			continue
 		}
 		bridge, err := engine.NewVPNBridge(vpnInfo.VPNAddress, vpnInfo.MTU)
 		if err != nil {
-			l.vpn.Disconnect()
+			disconnectVPNTransport(l.vpn)
 			budget.settle()
 			continue
 		}
 		cSess := l.vpn.Session()
 		if cSess == nil {
 			bridge.Close()
-			l.vpn.Disconnect()
+			disconnectVPNTransport(l.vpn)
 			budget.settle()
 			continue
 		}
