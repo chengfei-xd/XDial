@@ -171,7 +171,7 @@ func (c *anyConnectRuntimeCapability) runRecovery(work *anyConnectRecovery) {
 		oldBridge.Close()
 	}
 	if c.vpn != nil {
-		c.vpn.Disconnect()
+		disconnectVPNTransport(c.vpn)
 	}
 	// The budget is spent only on a network the host reports usable. While the
 	// system sleeps (including Dark Wake) or has no usable Underlay, the Line
@@ -210,41 +210,39 @@ func (c *anyConnectRuntimeCapability) runRecovery(work *anyConnectRecovery) {
 		c.mu.Unlock()
 		owner.notifyAnyConnectCapability(c, "line_reconnecting", attempt)
 		attemptStarted := time.Now()
-		info, err := c.vpn.Connect(config)
+		info, err := reconnectVPNClient(c.vpn, config)
 		connectTime := time.Since(attemptStarted)
 		if err != nil {
 			lastErr = err
-			c.vpn.Disconnect()
 			if !budget.settle() {
+				disconnectVPNTransport(c.vpn)
 				continue
 			}
-			if strict && !recovery.IsTransient(err) {
+			if (strict && !recovery.IsTransient(err)) || engine.IsAnyConnectAuthError(err) {
 				break
 			}
+			disconnectVPNTransport(c.vpn)
 			continue
 		}
 		if ctx.Err() != nil {
-			c.vpn.Disconnect()
 			lastErr = ctx.Err()
 			break
 		}
 		dns := anyConnectDNSServers(info.DNS)
 		if len(dns) == 0 {
 			lastErr = fmt.Errorf("AnyConnect did not provide a usable DNS server")
-			c.vpn.Disconnect()
 			break
 		}
 		bridge, err := engine.NewVPNBridge(info.VPNAddress, info.MTU)
 		if err != nil {
 			lastErr = err
-			c.vpn.Disconnect()
 			break
 		}
 		sess := c.vpn.Session()
 		if sess == nil || !preparedAnyConnectSessionAlive(sess) {
 			lastErr = io.EOF
 			bridge.Close()
-			c.vpn.Disconnect()
+			disconnectVPNTransport(c.vpn)
 			budget.settle()
 			continue
 		}
@@ -252,7 +250,6 @@ func (c *anyConnectRuntimeCapability) runRecovery(work *anyConnectRecovery) {
 		encoded, _ := stdjson.Marshal(dns)
 		if ctx.Err() != nil || !c.activate(bridge, sess, string(encoded), dns) {
 			bridge.Close()
-			c.vpn.Disconnect()
 			lastErr = context.Canceled
 			break
 		}
@@ -264,6 +261,9 @@ func (c *anyConnectRuntimeCapability) runRecovery(work *anyConnectRecovery) {
 		owner.notifyAnyConnectCapability(c, "line_connected", attempt)
 		lastErr = nil
 		break
+	}
+	if lastErr != nil && c.vpn != nil {
+		c.vpn.Disconnect()
 	}
 	c.mu.Lock()
 	work.err = lastErr
