@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kafeifei/xdial/core/config"
 	"github.com/kafeifei/xdial/core/recovery"
 	"sslcon/auth"
 	"sslcon/base"
@@ -34,6 +35,7 @@ type mockAnyConnectGateway struct {
 	postCount        int
 	connectCount     int
 	connectCookies   []string
+	connectSNIs      []string
 	validTokens      map[string]bool
 	nextIssuedToken  string
 	authErrorXML     string
@@ -45,12 +47,21 @@ type mockAnyConnectGateway struct {
 
 func startMockAnyConnectGateway(t *testing.T, initialToken string) *mockAnyConnectGateway {
 	t.Helper()
+	gw, err := tryStartMockAnyConnectGatewayAt(t, "127.0.0.1:0", initialToken)
+	if err != nil {
+		t.Fatalf("tls.Listen: %v", err)
+	}
+	return gw
+}
+
+func tryStartMockAnyConnectGatewayAt(t *testing.T, listenAddr, initialToken string) (*mockAnyConnectGateway, error) {
+	t.Helper()
 	cert := testGatewayCertificate(t)
-	ln, err := tls.Listen("tcp4", "127.0.0.1:0", &tls.Config{
+	ln, err := tls.Listen("tcp4", listenAddr, &tls.Config{
 		Certificates: []tls.Certificate{cert},
 	})
 	if err != nil {
-		t.Fatalf("tls.Listen: %v", err)
+		return nil, err
 	}
 	gw := &mockAnyConnectGateway{
 		listener:        ln,
@@ -81,7 +92,71 @@ func startMockAnyConnectGateway(t *testing.T, initialToken string) *mockAnyConne
 		gw.mu.Unlock()
 		gw.wg.Wait()
 	})
-	return gw
+	return gw, nil
+}
+
+func candidateSecondaryLocalIPv4s() []string {
+	candidates := []string{"127.0.0.2"}
+	seen := map[string]bool{"127.0.0.1": true, "127.0.0.2": true}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return candidates
+	}
+	var fallback []string
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			ipNet, ok := addr.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			ip4 := ipNet.IP.To4()
+			if ip4 == nil || ip4.IsLinkLocalUnicast() || ip4.IsUnspecified() {
+				continue
+			}
+			ipStr := ip4.String()
+			if seen[ipStr] {
+				continue
+			}
+			seen[ipStr] = true
+			if iface.Flags&net.FlagPointToPoint == 0 {
+				candidates = append(candidates, ipStr)
+			} else {
+				fallback = append(fallback, ipStr)
+			}
+		}
+	}
+	return append(candidates, fallback...)
+}
+
+// startDualIPMockGateways binds two distinct gateways on two distinct local
+// IPv4 addresses sharing the exact same TCP port so callers can verify
+// DialAddress updates while keeping Server/Host completely unchanged.
+func startDualIPMockGateways(t *testing.T, token string) (gw1 *mockAnyConnectGateway, ip1 string, gw2 *mockAnyConnectGateway, ip2 string, port string) {
+	t.Helper()
+	candidates := candidateSecondaryLocalIPv4s()
+	for attempt := 0; attempt < 5; attempt++ {
+		first, err := tryStartMockAnyConnectGatewayAt(t, "127.0.0.1:0", token)
+		if err != nil {
+			t.Fatalf("bind primary gateway: %v", err)
+		}
+		p := first.port()
+		for _, cand := range candidates {
+			second, err := tryStartMockAnyConnectGatewayAt(t, net.JoinHostPort(cand, p), token)
+			if err != nil {
+				continue
+			}
+			return first, "127.0.0.1", second, cand, p
+		}
+		_ = first.listener.Close()
+	}
+	return nil, "", nil, "", ""
 }
 
 func (g *mockAnyConnectGateway) serveConn(conn net.Conn) {
@@ -94,6 +169,7 @@ func (g *mockAnyConnectGateway) serveConn(conn net.Conn) {
 	if err := tlsConn.Handshake(); err != nil {
 		return
 	}
+	sni := tlsConn.ConnectionState().ServerName
 	reader := bufio.NewReader(tlsConn)
 	var authStep int
 	for {
@@ -144,6 +220,7 @@ func (g *mockAnyConnectGateway) serveConn(conn net.Conn) {
 			g.mu.Lock()
 			g.connectCount++
 			g.connectCookies = append(g.connectCookies, cookie)
+			g.connectSNIs = append(g.connectSNIs, sni)
 			forceCode := g.forceConnectCode
 			token := strings.TrimPrefix(cookie, "webvpn=")
 			valid := strings.HasPrefix(cookie, "webvpn=") && g.validTokens[token]
@@ -196,6 +273,12 @@ func (g *mockAnyConnectGateway) setForceConnectStatus(status string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.forceConnectCode = status
+}
+
+func (g *mockAnyConnectGateway) snapshotSNIs() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return append([]string(nil), g.connectSNIs...)
 }
 
 func (g *mockAnyConnectGateway) snapshot() (posts, connects int, cookies []string) {
@@ -322,11 +405,17 @@ func TestVPNClientHotReconnectReusesSessionTokenWithoutReauth(t *testing.T) {
 
 func TestVPNClientHotReconnectReusesTokenWhenDialAddressChanges(t *testing.T) {
 	setupEngineSSLConTest(t)
-	gw := startMockAnyConnectGateway(t, "tok-dial-change")
+	gw1, ip1, gw2, ip2, port := startDualIPMockGateways(t, "tok-dial-change")
+	if gw1 == nil || gw2 == nil {
+		t.Skip("host has no second bindable local IPv4 address for dual-gateway DialAddress test")
+	}
 	client := NewVPNClient()
+	// Keep Server completely unchanged across Connect and Reconnect; only
+	// DialAddress moves from ip1 to ip2 on the new network epoch.
+	server := "vpn.example.com:" + port
 	cfg := VPNConfig{
-		Server:        "vpn.example.com:" + gw.port(),
-		DialAddress:   "127.0.0.1",
+		Server:        server,
+		DialAddress:   ip1,
 		Username:      "alice",
 		Password:      "secret",
 		AllowInsecure: true,
@@ -339,15 +428,26 @@ func TestVPNClientHotReconnectReusesTokenWhenDialAddressChanges(t *testing.T) {
 
 	client.DisconnectTransport()
 
-	// Same identity, updated resolved IPv4 dial target (new network epoch).
 	updated := cfg
-	updated.DialAddress = "127.0.0.1"
+	updated.DialAddress = ip2
 	if _, err := client.Reconnect(updated); err != nil {
-		t.Fatalf("Reconnect() error = %v", err)
+		t.Fatalf("Reconnect() to updated DialAddress %s error = %v", ip2, err)
 	}
-	posts, connects, cookies := gw.snapshot()
-	if posts != 2 || connects != 2 || len(cookies) != 2 || cookies[1] != "webvpn=tok-dial-change" {
-		t.Fatalf("posts=%d connects=%d cookies=%v, want hot reconnect with tok-dial-change", posts, connects, cookies)
+
+	posts1, connects1, _ := gw1.snapshot()
+	if posts1 != 2 || connects1 != 1 {
+		t.Fatalf("gw1 (%s) posts=%d connects=%d, want 2 and 1 (must not redial old DialAddress)", ip1, posts1, connects1)
+	}
+	posts2, connects2, cookies2 := gw2.snapshot()
+	snis2 := gw2.snapshotSNIs()
+	if posts2 != 0 || connects2 != 1 {
+		t.Fatalf("gw2 (%s) posts=%d connects=%d, want 0 and 1", ip2, posts2, connects2)
+	}
+	if len(cookies2) != 1 || cookies2[0] != "webvpn=tok-dial-change" {
+		t.Fatalf("gw2 cookies = %v, want [webvpn=tok-dial-change]", cookies2)
+	}
+	if len(snis2) != 1 || snis2[0] != "vpn.example.com" {
+		t.Fatalf("gw2 SNIs = %v, want [vpn.example.com]", snis2)
 	}
 }
 
@@ -703,3 +803,136 @@ func TestVPNClient401FallbackTransientErrorClearsExpiredTokenForNextAttempt(t *t
 		t.Fatalf("expected 1 hot attempt and 3 cold connects, got hot=%d cold=%d", hotCalls, coldCalls)
 	}
 }
+
+func TestEngineAutoRecoveryUsesHotReconnectAndExplicitStartUsesColdConnect(t *testing.T) {
+	setupEngineSSLConTest(t)
+	gw := startMockAnyConnectGateway(t, "tok-cli-1")
+
+	profile := &config.Profile{
+		Lines: []config.Line{
+			{ID: "direct", Type: config.LineTypeDirect, Enabled: true},
+			{
+				ID:            "corp-vpn",
+				Type:          config.LineTypeVPN,
+				Enabled:       true,
+				VPNServer:     gw.addr(),
+				VPNUsername:   "alice",
+				VPNPassword:   "secret",
+				AllowInsecure: true,
+			},
+		},
+		Scenarios: []config.Scenario{
+			{ID: "default", DefaultLineID: "corp-vpn"},
+		},
+		ActiveScenarioID: "default",
+	}
+
+	vpnClient := NewVPNClient()
+	initialCfg := VPNConfig{
+		Server:        gw.addr(),
+		Username:      "alice",
+		Password:      "secret",
+		AllowInsecure: true,
+	}
+	if _, err := vpnClient.Connect(initialCfg); err != nil {
+		t.Fatalf("initial Connect() error = %v", err)
+	}
+	t.Cleanup(vpnClient.Disconnect)
+	firstSess := vpnClient.Session()
+	if firstSess == nil {
+		t.Fatal("initial session is nil")
+	}
+
+	// Build a CLI Engine in StatusConnected whose sing-box lookup fails cleanly
+	// after VPN dial so the test observes the exact VPNClient call without
+	// spawning a real sing-box binary.
+	reconnectFinished := make(chan struct{}, 1)
+	cb := &engineTestStatusCallback{
+		onStatus: func(raw string) {
+			if strings.Contains(raw, `"status":"disconnected"`) {
+				select {
+				case reconnectFinished <- struct{}{}:
+				default:
+				}
+			}
+		},
+	}
+	// Alternate underlay snapshots so connectInternal returns cleanly after the
+	// VPN dial without attempting to spawn a real sing-box binary even when
+	// build/tools/sing-box is on PATH (e.g. under `make test`).
+	var underlayCalls int
+	var underlayMu sync.Mutex
+	eng := &Engine{
+		status:    StatusConnected,
+		vpn:       vpnClient,
+		dns:       newDNSTakeover(t.TempDir()),
+		callback:  cb,
+		basePath:  t.TempDir(),
+		statePath: t.TempDir(),
+		profile:   profile,
+		detectDataPlaneUnderlay: func(context.Context) (string, error) {
+			underlayMu.Lock()
+			defer underlayMu.Unlock()
+			underlayCalls++
+			if underlayCalls%2 == 1 {
+				return "en0", nil
+			}
+			return "en1", nil
+		},
+		reconnectDelay: func(int) time.Duration {
+			return 0
+		},
+	}
+
+	// 1. Unexpected VPN drop triggers monitorVPN -> DisconnectTransport ->
+	//    reconnect -> connectInternal(..., true) -> VPNClient.Reconnect (hot!).
+	doneMonitor := make(chan struct{})
+	go func() {
+		eng.monitorVPN(firstSess.CloseChan)
+		close(doneMonitor)
+	}()
+	firstSess.Close()
+	<-doneMonitor
+	select {
+	case <-reconnectFinished:
+	case <-time.After(3 * time.Second):
+		t.Fatal("CLI reconnect path did not finish")
+	}
+
+	posts, connects, cookies := gw.snapshot()
+	if posts != 2 {
+		t.Fatalf("CLI auto-recovery ran cold auth: posts=%d, want 2", posts)
+	}
+	if connects != 2 || len(cookies) != 2 || cookies[1] != "webvpn=tok-cli-1" {
+		t.Fatalf("CLI auto-recovery CONNECTs=%d cookies=%v, want 2 with tok-cli-1", connects, cookies)
+	}
+
+	// 2. Explicit new connection (isRecovery=false) must clear cached token and
+	//    run cold authentication.
+	if _, err := vpnClient.Connect(initialCfg); err != nil {
+		t.Fatalf("seed Connect() error = %v", err)
+	}
+	gw.expireAllAndIssue("tok-cli-fresh")
+	_ = eng.connectInternal(context.Background(), profile)
+
+	posts, connects, cookies = gw.snapshot()
+	if posts != 6 {
+		t.Fatalf("explicit start posts=%d, want 6 (initial + seed + explicit cold)", posts)
+	}
+	if len(cookies) < 4 || cookies[len(cookies)-1] != "webvpn=tok-cli-fresh" {
+		t.Fatalf("explicit start cookies=%v, want last webvpn=tok-cli-fresh", cookies)
+	}
+}
+
+type engineTestStatusCallback struct {
+	onStatus func(string)
+}
+
+func (c *engineTestStatusCallback) OnStatusChanged(statusJSON string) {
+	if c.onStatus != nil {
+		c.onStatus(statusJSON)
+	}
+}
+
+func (c *engineTestStatusCallback) OnError(int, string) {}
+

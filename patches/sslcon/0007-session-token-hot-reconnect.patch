@@ -42,6 +42,7 @@ index 96d552a..26cac72 100644
  		AbortHandshake()
  		return err
 diff --git a/base/config.go b/base/config.go
+index b6371d9..361bfc4 100644
 --- a/base/config.go
 +++ b/base/config.go
 @@ -25,11 +25,16 @@ func (c *ClientConfig) SetXDialForceDPD(seconds int) {
@@ -105,10 +106,10 @@ index daf5d0f..78cc625 100644
  
 diff --git a/rpc/xdial_reconnect_test.go b/rpc/xdial_reconnect_test.go
 new file mode 100644
-index 0000000..9c3ff33
+index 0000000..ed1892a
 --- /dev/null
 +++ b/rpc/xdial_reconnect_test.go
-@@ -0,0 +1,367 @@
+@@ -0,0 +1,444 @@
 +package rpc
 +
 +import (
@@ -153,12 +154,21 @@ index 0000000..9c3ff33
 +
 +func startMockReconnectGateway(t *testing.T, issuedToken string) *mockReconnectGateway {
 +	t.Helper()
++	gw, err := tryStartMockReconnectGatewayAt(t, "127.0.0.1:0", issuedToken)
++	if err != nil {
++		t.Fatalf("tls.Listen: %v", err)
++	}
++	return gw
++}
++
++func tryStartMockReconnectGatewayAt(t *testing.T, listenAddr, issuedToken string) (*mockReconnectGateway, error) {
++	t.Helper()
 +	cert := rpcTestCertificate(t)
-+	ln, err := tls.Listen("tcp4", "127.0.0.1:0", &tls.Config{
++	ln, err := tls.Listen("tcp4", listenAddr, &tls.Config{
 +		Certificates: []tls.Certificate{cert},
 +	})
 +	if err != nil {
-+		t.Fatalf("tls.Listen: %v", err)
++		return nil, err
 +	}
 +	gw := &mockReconnectGateway{
 +		listener:    ln,
@@ -189,7 +199,68 @@ index 0000000..9c3ff33
 +		gw.mu.Unlock()
 +		gw.wg.Wait()
 +	})
-+	return gw
++	return gw, nil
++}
++
++func candidateSecondaryRPCIPv4s() []string {
++	candidates := []string{"127.0.0.2"}
++	seen := map[string]bool{"127.0.0.1": true, "127.0.0.2": true}
++	ifaces, err := net.Interfaces()
++	if err != nil {
++		return candidates
++	}
++	var fallback []string
++	for _, iface := range ifaces {
++		if iface.Flags&net.FlagUp == 0 {
++			continue
++		}
++		addrs, err := iface.Addrs()
++		if err != nil {
++			continue
++		}
++		for _, addr := range addrs {
++			ipNet, ok := addr.(*net.IPNet)
++			if !ok {
++				continue
++			}
++			ip4 := ipNet.IP.To4()
++			if ip4 == nil || ip4.IsLinkLocalUnicast() || ip4.IsUnspecified() {
++				continue
++			}
++			ipStr := ip4.String()
++			if seen[ipStr] {
++				continue
++			}
++			seen[ipStr] = true
++			if iface.Flags&net.FlagPointToPoint == 0 {
++				candidates = append(candidates, ipStr)
++			} else {
++				fallback = append(fallback, ipStr)
++			}
++		}
++	}
++	return append(candidates, fallback...)
++}
++
++func startDualIPReconnectGateways(t *testing.T, token string) (gw1 *mockReconnectGateway, ip1 string, gw2 *mockReconnectGateway, ip2 string, port string) {
++	t.Helper()
++	candidates := candidateSecondaryRPCIPv4s()
++	for attempt := 0; attempt < 5; attempt++ {
++		first, err := tryStartMockReconnectGatewayAt(t, "127.0.0.1:0", token)
++		if err != nil {
++			t.Fatalf("bind primary gateway: %v", err)
++		}
++		p := first.port()
++		for _, cand := range candidates {
++			second, err := tryStartMockReconnectGatewayAt(t, net.JoinHostPort(cand, p), token)
++			if err != nil {
++				continue
++			}
++			return first, "127.0.0.1", second, cand, p
++		}
++		_ = first.listener.Close()
++	}
++	return nil, "", nil, "", ""
 +}
 +
 +func (g *mockReconnectGateway) serveConn(conn net.Conn) {
@@ -396,28 +467,35 @@ index 0000000..9c3ff33
 +
 +func TestXDialSetupTunnelHotReconnectUsesUpdatedDialAddress(t *testing.T) {
 +	installRPCTestState(t)
-+	gw1 := startMockReconnectGateway(t, "tok-shared")
-+	gw2 := startMockReconnectGateway(t, "tok-shared")
++	gw1, ip1, gw2, ip2, port := startDualIPReconnectGateways(t, "tok-shared")
++	if gw1 == nil || gw2 == nil {
++		t.Skip("host has no second bindable local IPv4 address for dual-gateway DialAddress test")
++	}
 +
-+	auth.Prof.Host = "vpn.example.com:" + gw1.port()
-+	auth.Prof.DialAddress = "127.0.0.1"
++	// Keep Host completely unchanged across Connect and SetupTunnel(true);
++	// only DialAddress changes from ip1 to ip2 on the same port.
++	auth.Prof.Host = "vpn.example.com:" + port
++	auth.Prof.DialAddress = ip1
 +	if err := Connect(); err != nil {
 +		t.Fatalf("Connect() error = %v", err)
 +	}
 +	session.Sess.ActiveClose = true
 +	session.Sess.CSess.Close()
 +
-+	// Point to second gateway port with DialAddress while keeping TLS SNI.
-+	auth.Prof.Host = "vpn.example.com:" + gw2.port()
-+	auth.Prof.DialAddress = "127.0.0.1"
++	auth.Prof.DialAddress = ip2
 +	if err := SetupTunnel(true); err != nil {
-+		t.Fatalf("SetupTunnel(true) error = %v", err)
++		t.Fatalf("SetupTunnel(true) to %s error = %v", ip2, err)
 +	}
 +	session.Sess.ActiveClose = true
 +	session.Sess.CSess.Close()
++
++	posts1, connects1, _, _ := gw1.snapshot()
++	if posts1 != 2 || connects1 != 1 {
++		t.Fatalf("gw1 (%s) posts=%d connects=%d, want 2 and 1 (must not redial old DialAddress)", ip1, posts1, connects1)
++	}
 +	posts2, connects2, cookies2, snis2 := gw2.snapshot()
 +	if posts2 != 0 || connects2 != 1 {
-+		t.Fatalf("gw2 posts=%d connects=%d, want 0 and 1", posts2, connects2)
++		t.Fatalf("gw2 (%s) posts=%d connects=%d, want 0 and 1", ip2, posts2, connects2)
 +	}
 +	if len(cookies2) != 1 || cookies2[0] != "webvpn=tok-shared" {
 +		t.Fatalf("gw2 cookies = %v", cookies2)
@@ -476,6 +554,29 @@ index 0000000..9c3ff33
 +		t.Fatalf("InitAuth left stale SessionToken = %q", session.Sess.SessionToken)
 +	}
 +}
+diff --git a/session/session.go b/session/session.go
+index e254507..fef1aec 100644
+--- a/session/session.go
++++ b/session/session.go
+@@ -265,12 +265,14 @@ func (cSess *ConnSession) Close() {
+ 		if cSess.DtlsConnected.Load() {
+ 			cSess.DSess.Close()
+ 		}
+-		close(cSess.CloseChan)
++		var closeSessionChan chan struct{}
+ 		if cSess.Sess != nil && cSess.Sess.CSess == cSess {
+ 			cSess.Sess.CSess = nil
+-			if cSess.sessionCloseChan != nil {
+-				close(cSess.sessionCloseChan)
+-			}
++			closeSessionChan = cSess.sessionCloseChan
++		}
++		close(cSess.CloseChan)
++		if closeSessionChan != nil {
++			close(closeSessionChan)
+ 		}
+ 	})
+ }
 diff --git a/vpn/tunnel.go b/vpn/tunnel.go
 index e6b3381..ffb3509 100644
 --- a/vpn/tunnel.go
