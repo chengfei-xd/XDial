@@ -26,12 +26,34 @@ index e254507..35c729c 100644
  		close(cSess.CloseChan)
  		if cSess.Sess != nil && cSess.Sess.CSess == cSess {
  			cSess.Sess.CSess = nil
+diff --git a/session/xdial_liveness.go b/session/xdial_liveness.go
+index 2c12078..0ae8e23 100644
+--- a/session/xdial_liveness.go
++++ b/session/xdial_liveness.go
+@@ -108,6 +108,8 @@ type xdialDiagnosticsSnapshot struct {
+ 	SchemaVersion   int                     `json:"schema_version"`
+ 	ForceDPDSeconds int                     `json:"force_dpd_seconds"`
+ 	SessionAgeMS    int64                   `json:"session_age_ms"`
++	EffectiveMTU    int                     `json:"effective_mtu,omitempty"`
++	ProbedMTU       int                     `json:"probed_mtu,omitempty"`
+ 	Negotiated      xdialNegotiatedSnapshot `json:"negotiated"`
+ 	TLS             xdialTransportSnapshot  `json:"tls"`
+ 	DTLS            xdialTransportSnapshot  `json:"dtls"`
+@@ -674,6 +676,8 @@ func (cSess *ConnSession) XDialDiagnosticsJSON() string {
+ 		snapshot.Close = &reason
+ 	}
+ 	cSess.xdial.mu.Unlock()
++	snapshot.EffectiveMTU = cSess.XDialEffectiveMTU()
++	snapshot.ProbedMTU = cSess.XDialProbedMTU()
+ 	data, err := json.Marshal(snapshot)
+ 	if err != nil {
+ 		return ""
 diff --git a/session/xdial_mtu.go b/session/xdial_mtu.go
 new file mode 100644
-index 0000000..eba8820
+index 0000000..8c352d1
 --- /dev/null
 +++ b/session/xdial_mtu.go
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,216 @@
 +package session
 +
 +import (
@@ -52,6 +74,7 @@ index 0000000..eba8820
 +	baseMTU       int
 +	serverDTLSMTU int
 +	effectiveMTU  int
++	probedMTU     int
 +	nextID        uint64
 +	watchers      []xdialMTUWatcher
 +	closed        bool
@@ -131,6 +154,30 @@ index 0000000..eba8820
 +		return cSess.xdialMTU.effectiveMTU
 +	}
 +	return cSess.MTU
++}
++
++// XDialProbedMTU returns the latest confirmed DTLS path MTU probe result,
++// or 0 if path probing has not confirmed a value.
++func (cSess *ConnSession) XDialProbedMTU() int {
++	if cSess == nil || cSess.xdialMTU == nil {
++		return 0
++	}
++	cSess.xdialMTU.mu.Lock()
++	defer cSess.xdialMTU.mu.Unlock()
++	return cSess.xdialMTU.probedMTU
++}
++
++// XDialSetProbedMTU records the confirmed DTLS path MTU probe result for
++// diagnostics snapshots without altering the active effective MTU directly.
++func (cSess *ConnSession) XDialSetProbedMTU(mtu int) {
++	if cSess == nil || cSess.xdialMTU == nil || mtu <= 0 {
++		return
++	}
++	cSess.xdialMTU.mu.Lock()
++	if !cSess.xdialMTU.closed {
++		cSess.xdialMTU.probedMTU = mtu
++	}
++	cSess.xdialMTU.mu.Unlock()
 +}
 +
 +// XDialSetEffectiveMTU updates the active tunnel MTU and notifies all active
@@ -225,13 +272,14 @@ index 0000000..eba8820
 +}
 diff --git a/session/xdial_mtu_test.go b/session/xdial_mtu_test.go
 new file mode 100644
-index 0000000..e361399
+index 0000000..82a89a3
 --- /dev/null
 +++ b/session/xdial_mtu_test.go
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,174 @@
 +package session
 +
 +import (
++	"encoding/json"
 +	"net/http"
 +	"sync"
 +	"testing"
@@ -340,8 +388,70 @@ index 0000000..e361399
 +		t.Fatal("closed session accepted MTU update")
 +	}
 +}
++
++func TestXDialDiagnosticsJSONIncludesMTUSnapshot(t *testing.T) {
++	t.Run("omits-zero-mtu-fields", func(t *testing.T) {
++		cSess := (&Session{}).NewConnSession(&http.Header{})
++		var raw map[string]any
++		if err := json.Unmarshal([]byte(cSess.XDialDiagnosticsJSON()), &raw); err != nil {
++			t.Fatalf("unmarshal diagnostics: %v", err)
++		}
++		if raw["schema_version"] != float64(2) {
++			t.Fatalf("schema_version = %v, want 2", raw["schema_version"])
++		}
++		if _, exists := raw["effective_mtu"]; exists {
++			t.Fatalf("expected effective_mtu omitted when unset, got %v", raw["effective_mtu"])
++		}
++		if _, exists := raw["probed_mtu"]; exists {
++			t.Fatalf("expected probed_mtu omitted when unset, got %v", raw["probed_mtu"])
++		}
++	})
++
++	t.Run("reports-effective-and-probed-mtu", func(t *testing.T) {
++		header := http.Header{}
++		header.Set("X-CSTP-MTU", "1399")
++		cSess := (&Session{}).NewConnSession(&header)
++
++		var initial map[string]any
++		if err := json.Unmarshal([]byte(cSess.XDialDiagnosticsJSON()), &initial); err != nil {
++			t.Fatalf("unmarshal initial diagnostics: %v", err)
++		}
++		if initial["schema_version"] != float64(2) {
++			t.Fatalf("schema_version = %v, want 2", initial["schema_version"])
++		}
++		if initial["effective_mtu"] != float64(1399) {
++			t.Fatalf("initial effective_mtu = %v, want 1399", initial["effective_mtu"])
++		}
++		if _, exists := initial["probed_mtu"]; exists {
++			t.Fatalf("expected probed_mtu omitted before probing, got %v", initial["probed_mtu"])
++		}
++
++		cSess.XDialSetProbedMTU(1214)
++		cSess.XDialSetEffectiveMTU(1214)
++
++		var probed map[string]any
++		if err := json.Unmarshal([]byte(cSess.XDialDiagnosticsJSON()), &probed); err != nil {
++			t.Fatalf("unmarshal probed diagnostics: %v", err)
++		}
++		if probed["effective_mtu"] != float64(1214) || probed["probed_mtu"] != float64(1214) {
++			t.Fatalf("probed diagnostics = effective:%v probed:%v, want 1214/1214",
++				probed["effective_mtu"], probed["probed_mtu"])
++		}
++
++		// Fallback to TLS restores effective_mtu while preserving last probed_mtu.
++		cSess.XDialSetEffectiveMTU(1399)
++		var fallback map[string]any
++		if err := json.Unmarshal([]byte(cSess.XDialDiagnosticsJSON()), &fallback); err != nil {
++			t.Fatalf("unmarshal fallback diagnostics: %v", err)
++		}
++		if fallback["effective_mtu"] != float64(1399) || fallback["probed_mtu"] != float64(1214) {
++			t.Fatalf("fallback diagnostics = effective:%v probed:%v, want 1399/1214",
++				fallback["effective_mtu"], fallback["probed_mtu"])
++		}
++	})
++}
 diff --git a/vpn/dtls.go b/vpn/dtls.go
-index eaf0fa2..d9adc72 100644
+index eaf0fa2..7b43b75 100644
 --- a/vpn/dtls.go
 +++ b/vpn/dtls.go
 @@ -3,6 +3,7 @@ package vpn
@@ -392,9 +502,17 @@ index eaf0fa2..d9adc72 100644
  	// https://github.com/pion/dtls/pull/649
  	if err != nil {
  		base.Error(err)
-@@ -79,19 +89,55 @@ func dtlsChannel(cSess *session.ConnSession) {
+@@ -73,25 +83,66 @@ func dtlsChannel(cSess *session.ConnSession) {
+ 	}
+ 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+ 	defer cancel()
++	handshakeStart := time.Now()
+ 	if err = conn.HandshakeContext(ctx); err != nil {
+ 		base.Error(err)
+ 		close(cSess.DtlsSetupChan) // 没有成功建立 DTLS 隧道
  		return
  	}
++	handshakeRTT := time.Since(handshakeStart)
  
 -	cSess.DtlsConnected.Store(true)
 -	cSess.XDialRecordTransportReady("dtls")
@@ -428,7 +546,7 @@ index eaf0fa2..d9adc72 100644
 +		}
 +	}
 +
-+	probedMTU, probed, probeErr := runDTLSPathMTUProbe(conn, packet, cSess, isIPv6, initialDTLSMTU)
++	probedMTU, probed, probeErr := runDTLSPathMTUProbe(conn, packet, cSess, isIPv6, initialDTLSMTU, handshakeRTT)
 +	if probeErr != nil {
 +		if !errors.Is(probeErr, errDTLSProbeDisconnected) && !errors.Is(probeErr, errDTLSProbeClosed) {
 +			cSess.XDialRecordReadFailure("dtls", probeErr)
@@ -437,9 +555,12 @@ index eaf0fa2..d9adc72 100644
 +		close(cSess.DtlsSetupChan)
 +		return
 +	}
-+	if probed && probedMTU > 0 && probedMTU < initialDTLSMTU {
-+		if prev, changed := cSess.XDialSetEffectiveMTU(probedMTU); changed {
-+			logDTLSMTUAdjustment("dtls-pmtu-probe", prev, probedMTU, negotiatedCipher)
++	if probed && probedMTU > 0 {
++		cSess.XDialSetProbedMTU(probedMTU)
++		if probedMTU < initialDTLSMTU {
++			if prev, changed := cSess.XDialSetEffectiveMTU(probedMTU); changed {
++				logDTLSMTUAdjustment("dtls-pmtu-probe", prev, probedMTU, negotiatedCipher)
++			}
 +		}
 +	}
 +	if isSessionClosed(cSess) {
@@ -455,7 +576,7 @@ index eaf0fa2..d9adc72 100644
  	base.Info("dtls channel negotiation succeeded")
  
  	go payloadOutDTLSToServer(conn, dSess, cSess)
-@@ -243,15 +289,20 @@ func (store *SessionStore) Del([]byte) error {
+@@ -243,15 +294,20 @@ func (store *SessionStore) Del([]byte) error {
  // dialDTLS controls the UDP fd before its first packet. DTLS requires an
  // unconnected PacketConn; net.DialUDP cannot implement WriteTo semantics.
  func dialDTLS(network string, addr *net.UDPAddr, config *dtls.Config, control func(string, string, syscall.RawConn) error) (*dtls.Conn, error) {
@@ -494,10 +615,10 @@ index e6b3381..d17bb7b 100644
  	// }
 diff --git a/vpn/xdial_mtu.go b/vpn/xdial_mtu.go
 new file mode 100644
-index 0000000..b9386e8
+index 0000000..b31c58a
 --- /dev/null
 +++ b/vpn/xdial_mtu.go
-@@ -0,0 +1,553 @@
+@@ -0,0 +1,582 @@
 +package vpn
 +
 +import (
@@ -524,9 +645,13 @@ index 0000000..b9386e8
 +
 +	dtlsProbeMagic          = "XDMT"
 +	dtlsProbeHeaderSize     = 8 // 4-byte magic + 2-byte seq + 2-byte probed payload len
-+	defaultProbeAttemptWait = 350 * time.Millisecond
++	minProbeAttemptWait     = 500 * time.Millisecond
++	maxProbeAttemptWait     = 1500 * time.Millisecond
++	defaultProbeAttemptWait = minProbeAttemptWait
 +	defaultProbeRetries     = 1
-+	defaultProbeTotalWait   = 3500 * time.Millisecond
++	minProbeTotalWait       = 3500 * time.Millisecond
++	maxProbeTotalWait       = 8000 * time.Millisecond
++	defaultProbeTotalWait   = minProbeTotalWait
 +	defaultProbeStepWidth   = 8
 +	defaultProbeMaxSteps    = 10
 +)
@@ -675,14 +800,38 @@ index 0000000..b9386e8
 +	MaxSteps       int
 +}
 +
-+func defaultDTLSProbeConfig(upperMTU int) dtlsMTUProbeConfig {
++// dtlsProbeTimeoutsForHandshake derives bounded per-attempt and total probe
++// budgets from the measured DTLS handshake duration so high-latency paths
++// (for example 200-400ms overseas RTT) do not misclassify normal 1500-byte
++// paths as oversized packets.
++func dtlsProbeTimeoutsForHandshake(handshakeRTT time.Duration) (attemptTimeout, totalTimeout time.Duration) {
++	attemptTimeout = 3 * handshakeRTT
++	if attemptTimeout < minProbeAttemptWait {
++		attemptTimeout = minProbeAttemptWait
++	}
++	if attemptTimeout > maxProbeAttemptWait {
++		attemptTimeout = maxProbeAttemptWait
++	}
++
++	totalTimeout = 6 * attemptTimeout
++	if totalTimeout < minProbeTotalWait {
++		totalTimeout = minProbeTotalWait
++	}
++	if totalTimeout > maxProbeTotalWait {
++		totalTimeout = maxProbeTotalWait
++	}
++	return attemptTimeout, totalTimeout
++}
++
++func defaultDTLSProbeConfig(upperMTU int, handshakeRTT time.Duration) dtlsMTUProbeConfig {
++	attemptTimeout, totalTimeout := dtlsProbeTimeoutsForHandshake(handshakeRTT)
 +	return dtlsMTUProbeConfig{
 +		UpperMTU:       upperMTU,
 +		MinMTU:         defaultMinTunnelMTU,
 +		StepTolerance:  defaultProbeStepWidth,
-+		AttemptTimeout: defaultProbeAttemptWait,
++		AttemptTimeout: attemptTimeout,
 +		Retries:        defaultProbeRetries,
-+		TotalTimeout:   defaultProbeTotalWait,
++		TotalTimeout:   totalTimeout,
 +		MaxSteps:       defaultProbeMaxSteps,
 +	}
 +}
@@ -1019,6 +1168,7 @@ index 0000000..b9386e8
 +	cSess *session.ConnSession,
 +	isIPv6 bool,
 +	upperMTU int,
++	handshakeRTT time.Duration,
 +) (int, bool, error) {
 +	if upperMTU <= 0 {
 +		return upperMTU, false, nil
@@ -1045,7 +1195,7 @@ index 0000000..b9386e8
 +		_ = conn.SetWriteDeadline(time.Time{})
 +	}()
 +
-+	return probeDTLSPathMTU(conn, cSess, defaultDTLSProbeConfig(upperMTU))
++	return probeDTLSPathMTU(conn, cSess, defaultDTLSProbeConfig(upperMTU, handshakeRTT))
 +}
 +
 +func logDTLSMTUAdjustment(reason string, prevMTU, newMTU int, cipherSuite string) {
@@ -1225,10 +1375,10 @@ index 0000000..96506db
 +}
 diff --git a/vpn/xdial_mtu_test.go b/vpn/xdial_mtu_test.go
 new file mode 100644
-index 0000000..7f9b425
+index 0000000..a3eb012
 --- /dev/null
 +++ b/vpn/xdial_mtu_test.go
-@@ -0,0 +1,637 @@
+@@ -0,0 +1,740 @@
 +package vpn
 +
 +import (
@@ -1864,5 +2014,108 @@ index 0000000..7f9b425
 +	}
 +	if conn.writeCount() != 0 {
 +		t.Fatalf("expected 0 writes when UpperMTU <= MinMTU, got %d", conn.writeCount())
++	}
++}
++
++func TestDTLSProbeTimeoutsForHandshake(t *testing.T) {
++	tests := []struct {
++		name        string
++		handshake   time.Duration
++		wantAttempt time.Duration
++		wantTotal   time.Duration
++	}{
++		{
++			name:        "zero-handshake-uses-floor",
++			handshake:   0,
++			wantAttempt: 500 * time.Millisecond,
++			wantTotal:   3500 * time.Millisecond,
++		},
++		{
++			name:        "low-latency-clamped-to-floor",
++			handshake:   20 * time.Millisecond,
++			wantAttempt: 500 * time.Millisecond,
++			wantTotal:   3500 * time.Millisecond,
++		},
++		{
++			name:        "moderate-latency-100ms-clamped-to-floor",
++			handshake:   100 * time.Millisecond,
++			wantAttempt: 500 * time.Millisecond,
++			wantTotal:   3500 * time.Millisecond,
++		},
++		{
++			name:        "mid-latency-200ms",
++			handshake:   200 * time.Millisecond,
++			wantAttempt: 600 * time.Millisecond,
++			wantTotal:   3600 * time.Millisecond,
++		},
++		{
++			name:        "high-latency-overseas-300ms",
++			handshake:   300 * time.Millisecond,
++			wantAttempt: 900 * time.Millisecond,
++			wantTotal:   5400 * time.Millisecond,
++		},
++		{
++			name:        "extreme-latency-clamped-to-ceiling",
++			handshake:   600 * time.Millisecond,
++			wantAttempt: 1500 * time.Millisecond,
++			wantTotal:   8000 * time.Millisecond,
++		},
++	}
++
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			gotAttempt, gotTotal := dtlsProbeTimeoutsForHandshake(tc.handshake)
++			if gotAttempt != tc.wantAttempt || gotTotal != tc.wantTotal {
++				t.Fatalf("dtlsProbeTimeoutsForHandshake(%v) = (%v, %v), want (%v, %v)",
++					tc.handshake, gotAttempt, gotTotal, tc.wantAttempt, tc.wantTotal)
++			}
++		})
++	}
++}
++
++func TestProbeDTLSPathMTUDynamicTimeoutAcrossLowAndHighRTT(t *testing.T) {
++	cases := []struct {
++		name         string
++		handshakeRTT time.Duration
++		replyDelay   time.Duration
++	}{
++		{
++			name:         "low-latency-path",
++			handshakeRTT: 20 * time.Millisecond,
++			replyDelay:   15 * time.Millisecond,
++		},
++		{
++			name:         "high-latency-300ms-path-exceeds-old-350ms-timeout",
++			handshakeRTT: 300 * time.Millisecond,
++			replyDelay:   380 * time.Millisecond,
++		},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			var conn *mockDTLSProbeConn
++			conn = newMockDTLSProbeConn(func(p []byte) error {
++				if p[0] == 0x03 {
++					resp := append([]byte(nil), p...)
++					resp[0] = 0x04
++					time.AfterFunc(tc.replyDelay, func() {
++						conn.push(resp)
++					})
++				}
++				return nil
++			})
++
++			cfg := defaultDTLSProbeConfig(1399, tc.handshakeRTT)
++			mtu, probed, err := probeDTLSPathMTU(conn, nil, cfg)
++			if err != nil {
++				t.Fatalf("probeDTLSPathMTU error: %v", err)
++			}
++			if !probed || mtu != 1399 {
++				t.Fatalf("probeDTLSPathMTU = (%d, %t), want (1399, true)", mtu, probed)
++			}
++			if got := conn.writeCount(); got != 1 {
++				t.Fatalf("expected 1 probe write on healthy path, got %d", got)
++			}
++		})
 +	}
 +}
