@@ -1,5 +1,5 @@
 diff --git a/session/session.go b/session/session.go
-index e254507..35c729c 100644
+index fef1aec..ac4728c 100644
 --- a/session/session.go
 +++ b/session/session.go
 @@ -81,6 +81,7 @@ type ConnSession struct {
@@ -18,14 +18,14 @@ index e254507..35c729c 100644
  	return cSess
  }
  
-@@ -265,6 +267,7 @@ func (cSess *ConnSession) Close() {
- 		if cSess.DtlsConnected.Load() {
- 			cSess.DSess.Close()
+@@ -270,6 +272,7 @@ func (cSess *ConnSession) Close() {
+ 			cSess.Sess.CSess = nil
+ 			closeSessionChan = cSess.sessionCloseChan
  		}
 +		cSess.xdialCloseMTU()
  		close(cSess.CloseChan)
- 		if cSess.Sess != nil && cSess.Sess.CSess == cSess {
- 			cSess.Sess.CSess = nil
+ 		if closeSessionChan != nil {
+ 			close(closeSessionChan)
 diff --git a/session/xdial_liveness.go b/session/xdial_liveness.go
 index 2c12078..0ae8e23 100644
 --- a/session/xdial_liveness.go
@@ -601,7 +601,7 @@ index eaf0fa2..7b43b75 100644
 +	return conn, packet, nil
  }
 diff --git a/vpn/tunnel.go b/vpn/tunnel.go
-index e6b3381..d17bb7b 100644
+index ffb3509..859da35 100644
 --- a/vpn/tunnel.go
 +++ b/vpn/tunnel.go
 @@ -25,7 +25,7 @@ func init() {

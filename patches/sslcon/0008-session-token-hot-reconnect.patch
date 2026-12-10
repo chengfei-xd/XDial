@@ -1,0 +1,725 @@
+diff --git a/auth/auth.go b/auth/auth.go
+index 96d552a..26cac72 100644
+--- a/auth/auth.go
++++ b/auth/auth.go
+@@ -80,9 +80,9 @@ func init() {
+ 	Prof.ComputerName, Prof.DeviceType, Prof.PlatformVersion, Prof.UniqueId = loadHostInfo()
+ }
+ 
+-// InitAuth 确定用户组和服务端认证地址 AuthPath
+-func InitAuth() error {
+-	WebVpnCookie = ""
++// Dial establishes a fresh TLS connection to the configured AnyConnect gateway
++// and initializes the handshake deadline and buffered reader.
++func Dial() error {
+ 	// https://github.com/mwitkow/go-http-dialer
+ 	config := tls.Config{
+ 		InsecureSkipVerify: base.Cfg.InsecureSkipVerify,
+@@ -102,6 +102,16 @@ func InitAuth() error {
+ 		return fmt.Errorf("secure tunnel handshake deadline setup failed: %w", err)
+ 	}
+ 	BufR = bufio.NewReader(Conn)
++	return nil
++}
++
++// InitAuth 确定用户组和服务端认证地址 AuthPath
++func InitAuth() error {
++	WebVpnCookie = ""
++	session.Sess.SessionToken = ""
++	if err := Dial(); err != nil {
++		return err
++	}
+ 	// base.Info(Conn.ConnectionState().Version)
+ 
+ 	dtd := new(proto.DTD)
+@@ -109,7 +119,7 @@ func InitAuth() error {
+ 	Prof.AppVersion = base.Cfg.AgentVersion
+ 	Prof.MacAddress = base.LocalInterface.Mac
+ 
+-	err = tplPost(tplInit, "", dtd)
++	err := tplPost(tplInit, "", dtd)
+ 	if err != nil {
+ 		AbortHandshake()
+ 		return err
+diff --git a/base/config.go b/base/config.go
+index cb128b5..5eb9940 100644
+--- a/base/config.go
++++ b/base/config.go
+@@ -25,11 +25,16 @@ func (c *ClientConfig) SetXDialForceDPD(seconds int) {
+ 	if seconds < 0 {
+ 		seconds = 0
+ 	}
++	xdialClientVersionMu.Lock()
+ 	c.xdialForceDPD = seconds
++	xdialClientVersionMu.Unlock()
+ }
+ 
+ func (c *ClientConfig) XDialForceDPD() int {
+-	return c.xdialForceDPD
++	xdialClientVersionMu.RLock()
++	seconds := c.xdialForceDPD
++	xdialClientVersionMu.RUnlock()
++	return seconds
+ }
+ 
+ // SetXDialClientVersion sets the XDial client version appended to AnyConnect
+diff --git a/rpc/connect.go b/rpc/connect.go
+index daf5d0f..78cc625 100644
+--- a/rpc/connect.go
++++ b/rpc/connect.go
+@@ -40,6 +40,9 @@ func configureConnectionProfile(profile *auth.Profile) error {
+ 	if err != nil {
+ 		return err
+ 	}
++	if profile.Scheme == "" {
++		profile.Scheme = "https://"
++	}
+ 	profile.HostWithPort = hostWithPort
+ 	profile.TLSServerName = serverName
+ 	profile.DialHostWithPort = hostWithPort
+@@ -94,6 +97,14 @@ func connectionIdentity(server string) (hostWithPort, serverName string, err err
+ 
+ // SetupTunnel 操作系统长时间睡眠后再自动连接会失败，仅用于短时间断线自动重连
+ func SetupTunnel(reconnect bool) error {
++	if reconnect {
++		if strings.TrimSpace(session.Sess.SessionToken) == "" {
++			return fmt.Errorf("session token is unavailable for tunnel reconnect")
++		}
++		if err := configureConnectionProfile(auth.Prof); err != nil {
++			return err
++		}
++	}
+ 	// 为适应复杂网络环境，必须能够感知网卡变化，建议由前端获取当前网络信息发送过来，而不是登陆前由 Go 处理
+ 	// 断网重连时网卡信息可能已经变化，所以建立隧道时重新获取网卡信息
+ 	if reconnect && !auth.Prof.Initialized {
+@@ -102,6 +113,11 @@ func SetupTunnel(reconnect bool) error {
+ 			return err
+ 		}
+ 	}
++	if reconnect {
++		if err := auth.Dial(); err != nil {
++			return err
++		}
++	}
+ 	return vpn.SetupTunnel()
+ }
+ 
+diff --git a/rpc/xdial_reconnect_test.go b/rpc/xdial_reconnect_test.go
+new file mode 100644
+index 0000000..ed1892a
+--- /dev/null
++++ b/rpc/xdial_reconnect_test.go
+@@ -0,0 +1,444 @@
++package rpc
++
++import (
++	"bufio"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/tls"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"encoding/pem"
++	"errors"
++	"fmt"
++	"io"
++	"math/big"
++	"net"
++	"net/http"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"sslcon/auth"
++	"sslcon/base"
++	"sslcon/session"
++	"sslcon/vpn"
++)
++
++type mockReconnectGateway struct {
++	listener       net.Listener
++	mu             sync.Mutex
++	postCount      int
++	connectCount   int
++	connectCookies []string
++	connectSNIs    []string
++	validToken     string
++	issuedToken    string
++	rejectConnect  string
++	conns          []net.Conn
++	wg             sync.WaitGroup
++}
++
++func startMockReconnectGateway(t *testing.T, issuedToken string) *mockReconnectGateway {
++	t.Helper()
++	gw, err := tryStartMockReconnectGatewayAt(t, "127.0.0.1:0", issuedToken)
++	if err != nil {
++		t.Fatalf("tls.Listen: %v", err)
++	}
++	return gw
++}
++
++func tryStartMockReconnectGatewayAt(t *testing.T, listenAddr, issuedToken string) (*mockReconnectGateway, error) {
++	t.Helper()
++	cert := rpcTestCertificate(t)
++	ln, err := tls.Listen("tcp4", listenAddr, &tls.Config{
++		Certificates: []tls.Certificate{cert},
++	})
++	if err != nil {
++		return nil, err
++	}
++	gw := &mockReconnectGateway{
++		listener:    ln,
++		validToken:  issuedToken,
++		issuedToken: issuedToken,
++	}
++	gw.wg.Add(1)
++	go func() {
++		defer gw.wg.Done()
++		for {
++			conn, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			gw.mu.Lock()
++			gw.conns = append(gw.conns, conn)
++			gw.mu.Unlock()
++			gw.wg.Add(1)
++			go gw.serveConn(conn)
++		}
++	}()
++	t.Cleanup(func() {
++		_ = ln.Close()
++		gw.mu.Lock()
++		for _, c := range gw.conns {
++			_ = c.Close()
++		}
++		gw.mu.Unlock()
++		gw.wg.Wait()
++	})
++	return gw, nil
++}
++
++func candidateSecondaryRPCIPv4s() []string {
++	candidates := []string{"127.0.0.2"}
++	seen := map[string]bool{"127.0.0.1": true, "127.0.0.2": true}
++	ifaces, err := net.Interfaces()
++	if err != nil {
++		return candidates
++	}
++	var fallback []string
++	for _, iface := range ifaces {
++		if iface.Flags&net.FlagUp == 0 {
++			continue
++		}
++		addrs, err := iface.Addrs()
++		if err != nil {
++			continue
++		}
++		for _, addr := range addrs {
++			ipNet, ok := addr.(*net.IPNet)
++			if !ok {
++				continue
++			}
++			ip4 := ipNet.IP.To4()
++			if ip4 == nil || ip4.IsLinkLocalUnicast() || ip4.IsUnspecified() {
++				continue
++			}
++			ipStr := ip4.String()
++			if seen[ipStr] {
++				continue
++			}
++			seen[ipStr] = true
++			if iface.Flags&net.FlagPointToPoint == 0 {
++				candidates = append(candidates, ipStr)
++			} else {
++				fallback = append(fallback, ipStr)
++			}
++		}
++	}
++	return append(candidates, fallback...)
++}
++
++func startDualIPReconnectGateways(t *testing.T, token string) (gw1 *mockReconnectGateway, ip1 string, gw2 *mockReconnectGateway, ip2 string, port string) {
++	t.Helper()
++	candidates := candidateSecondaryRPCIPv4s()
++	for attempt := 0; attempt < 5; attempt++ {
++		first, err := tryStartMockReconnectGatewayAt(t, "127.0.0.1:0", token)
++		if err != nil {
++			t.Fatalf("bind primary gateway: %v", err)
++		}
++		p := first.port()
++		for _, cand := range candidates {
++			second, err := tryStartMockReconnectGatewayAt(t, net.JoinHostPort(cand, p), token)
++			if err != nil {
++				continue
++			}
++			return first, "127.0.0.1", second, cand, p
++		}
++		_ = first.listener.Close()
++	}
++	return nil, "", nil, "", ""
++}
++
++func (g *mockReconnectGateway) serveConn(conn net.Conn) {
++	defer g.wg.Done()
++	defer conn.Close()
++	tlsConn, ok := conn.(*tls.Conn)
++	if !ok {
++		return
++	}
++	if err := tlsConn.Handshake(); err != nil {
++		return
++	}
++	sni := tlsConn.ConnectionState().ServerName
++	reader := bufio.NewReader(tlsConn)
++	for {
++		req, err := http.ReadRequest(reader)
++		if err != nil {
++			return
++		}
++		_, _ = io.Copy(io.Discard, req.Body)
++		_ = req.Body.Close()
++
++		switch req.Method {
++		case http.MethodPost:
++			g.mu.Lock()
++			g.postCount++
++			step := g.postCount
++			token := g.issuedToken
++			g.mu.Unlock()
++			var body string
++			if step%2 == 1 {
++				body = `<config-auth type="auth-request"><auth><form action="/auth"/></auth></config-auth>`
++			} else {
++				body = fmt.Sprintf(`<config-auth type="complete"><session-token>%s</session-token></config-auth>`, token)
++			}
++			_, err = fmt.Fprintf(tlsConn, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
++			if err != nil {
++				return
++			}
++		case http.MethodConnect:
++			cookie := req.Header.Get("Cookie")
++			g.mu.Lock()
++			g.connectCount++
++			g.connectCookies = append(g.connectCookies, cookie)
++			g.connectSNIs = append(g.connectSNIs, sni)
++			validToken := g.validToken
++			rejectStatus := g.rejectConnect
++			g.mu.Unlock()
++			if rejectStatus != "" {
++				_, _ = fmt.Fprintf(tlsConn, "HTTP/1.1 %s\r\nContent-Length: 0\r\n\r\n", rejectStatus)
++				return
++			}
++			if cookie != "webvpn="+validToken {
++				_, _ = fmt.Fprintf(tlsConn, "HTTP/1.1 401 Cookie is not acceptable\r\nContent-Length: 0\r\n\r\n")
++				return
++			}
++			_, err = fmt.Fprintf(tlsConn, "HTTP/1.1 200 OK\r\nX-CSTP-Address: 10.0.0.2\r\nX-CSTP-Netmask: 255.255.255.0\r\nX-CSTP-MTU: 1399\r\nX-CSTP-DNS: 10.0.0.53\r\nX-CSTP-DPD: 30\r\n\r\n")
++			if err != nil {
++				return
++			}
++			_, _ = io.Copy(io.Discard, tlsConn)
++			return
++		default:
++			_, _ = fmt.Fprintf(tlsConn, "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n")
++			return
++		}
++	}
++}
++
++func (g *mockReconnectGateway) addr() string {
++	return g.listener.Addr().String()
++}
++
++func (g *mockReconnectGateway) port() string {
++	_, port, _ := net.SplitHostPort(g.listener.Addr().String())
++	return port
++}
++
++func (g *mockReconnectGateway) snapshot() (posts, connects int, cookies, snis []string) {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	return g.postCount, g.connectCount,
++		append([]string(nil), g.connectCookies...),
++		append([]string(nil), g.connectSNIs...)
++}
++
++var initRPCTestLogOnce sync.Once
++
++func installRPCTestState(t *testing.T) {
++	t.Helper()
++	oldProf, oldConn, oldBufR := auth.Prof, auth.Conn, auth.BufR
++	oldCookie := auth.WebVpnCookie
++	oldSess := session.Sess
++	oldCfg := *base.Cfg
++	oldLocal := *base.LocalInterface
++
++	auth.Prof = &auth.Profile{
++		Scheme:      "https://",
++		Initialized: true,
++		Username:    "alice",
++		Password:    "secret",
++	}
++	auth.Conn = nil
++	auth.BufR = nil
++	auth.WebVpnCookie = ""
++	session.Sess = &session.Session{}
++	base.Cfg.NoTUN = true
++	base.Cfg.NoDTLS = true
++	base.Cfg.InsecureSkipVerify = true
++	base.Cfg.CiscoCompat = true
++	base.Cfg.AgentVersion = "4.10.07062"
++	base.Cfg.LogLevel = "Error"
++	base.Cfg.SetXDialForceDPD(5)
++	initRPCTestLogOnce.Do(base.InitLog)
++	base.LocalInterface.Ip4 = "192.0.2.10"
++	base.LocalInterface.Mac = "00:11:22:33:44:55"
++
++	t.Cleanup(func() {
++		_ = auth.CompleteHandshake()
++		if auth.Conn != nil {
++			_ = auth.Conn.Close()
++		}
++		auth.Prof, auth.Conn, auth.BufR = oldProf, oldConn, oldBufR
++		auth.WebVpnCookie = oldCookie
++		session.Sess = oldSess
++		*base.Cfg = oldCfg
++		*base.LocalInterface = oldLocal
++	})
++}
++
++func rpcTestCertificate(t *testing.T) tls.Certificate {
++	t.Helper()
++	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatalf("generate key: %v", err)
++	}
++	template := x509.Certificate{
++		SerialNumber: big.NewInt(1),
++		Subject:      pkix.Name{CommonName: "vpn.example.com"},
++		DNSNames:     []string{"vpn.example.com"},
++		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
++		NotBefore:    time.Now().Add(-time.Minute),
++		NotAfter:     time.Now().Add(time.Hour),
++		KeyUsage:     x509.KeyUsageDigitalSignature,
++	}
++	der, err := x509.CreateCertificate(rand.Reader, &template, &template, &privateKey.PublicKey, privateKey)
++	if err != nil {
++		t.Fatalf("create certificate: %v", err)
++	}
++	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
++	keyDER, err := x509.MarshalPKCS8PrivateKey(privateKey)
++	if err != nil {
++		t.Fatalf("marshal key: %v", err)
++	}
++	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
++	cert, err := tls.X509KeyPair(certPEM, keyPEM)
++	if err != nil {
++		t.Fatalf("parse certificate: %v", err)
++	}
++	return cert
++}
++
++func TestXDialSetupTunnelHotReconnectReusesSessionToken(t *testing.T) {
++	installRPCTestState(t)
++	gw := startMockReconnectGateway(t, "tok-hot-1")
++	auth.Prof.Host = gw.addr()
++
++	if err := Connect(); err != nil {
++		t.Fatalf("Connect() error = %v", err)
++	}
++	firstSess := session.Sess.CSess
++	if firstSess == nil {
++		t.Fatal("Connect() did not create ConnSession")
++	}
++	if session.Sess.SessionToken != "tok-hot-1" {
++		t.Fatalf("SessionToken = %q, want tok-hot-1", session.Sess.SessionToken)
++	}
++
++	// Close only the transport channel while keeping SessionToken.
++	session.Sess.ActiveClose = true
++	firstSess.Close()
++
++	if err := SetupTunnel(true); err != nil {
++		t.Fatalf("SetupTunnel(true) error = %v", err)
++	}
++	secondSess := session.Sess.CSess
++	if secondSess == nil || secondSess == firstSess {
++		t.Fatal("SetupTunnel(true) did not establish a fresh ConnSession")
++	}
++	session.Sess.ActiveClose = true
++	secondSess.Close()
++
++	posts, connects, cookies, _ := gw.snapshot()
++	if posts != 2 {
++		t.Fatalf("POST auth count = %d, want 2 (no extra auth on hot reconnect)", posts)
++	}
++	if connects != 2 {
++		t.Fatalf("CONNECT count = %d, want 2", connects)
++	}
++	if len(cookies) != 2 || cookies[0] != "webvpn=tok-hot-1" || cookies[1] != "webvpn=tok-hot-1" {
++		t.Fatalf("CONNECT cookies = %v, want two webvpn=tok-hot-1", cookies)
++	}
++}
++
++func TestXDialSetupTunnelHotReconnectUsesUpdatedDialAddress(t *testing.T) {
++	installRPCTestState(t)
++	gw1, ip1, gw2, ip2, port := startDualIPReconnectGateways(t, "tok-shared")
++	if gw1 == nil || gw2 == nil {
++		t.Skip("host has no second bindable local IPv4 address for dual-gateway DialAddress test")
++	}
++
++	// Keep Host completely unchanged across Connect and SetupTunnel(true);
++	// only DialAddress changes from ip1 to ip2 on the same port.
++	auth.Prof.Host = "vpn.example.com:" + port
++	auth.Prof.DialAddress = ip1
++	if err := Connect(); err != nil {
++		t.Fatalf("Connect() error = %v", err)
++	}
++	session.Sess.ActiveClose = true
++	session.Sess.CSess.Close()
++
++	auth.Prof.DialAddress = ip2
++	if err := SetupTunnel(true); err != nil {
++		t.Fatalf("SetupTunnel(true) to %s error = %v", ip2, err)
++	}
++	session.Sess.ActiveClose = true
++	session.Sess.CSess.Close()
++
++	posts1, connects1, _, _ := gw1.snapshot()
++	if posts1 != 2 || connects1 != 1 {
++		t.Fatalf("gw1 (%s) posts=%d connects=%d, want 2 and 1 (must not redial old DialAddress)", ip1, posts1, connects1)
++	}
++	posts2, connects2, cookies2, snis2 := gw2.snapshot()
++	if posts2 != 0 || connects2 != 1 {
++		t.Fatalf("gw2 (%s) posts=%d connects=%d, want 0 and 1", ip2, posts2, connects2)
++	}
++	if len(cookies2) != 1 || cookies2[0] != "webvpn=tok-shared" {
++		t.Fatalf("gw2 cookies = %v", cookies2)
++	}
++	if len(snis2) != 1 || snis2[0] != "vpn.example.com" {
++		t.Fatalf("gw2 SNI = %v, want vpn.example.com", snis2)
++	}
++}
++
++func TestXDialSetupTunnelHotReconnectReturnsSessionRejectedOn401(t *testing.T) {
++	installRPCTestState(t)
++	gw := startMockReconnectGateway(t, "tok-valid")
++	auth.Prof.Host = gw.addr()
++	session.Sess.SessionToken = "tok-expired"
++
++	err := SetupTunnel(true)
++	if err == nil {
++		t.Fatal("expected 401 session rejection error")
++	}
++	var negotiationErr *vpn.TunnelNegotiationError
++	if !errors.As(err, &negotiationErr) {
++		t.Fatalf("error %T is not *vpn.TunnelNegotiationError: %v", err, err)
++	}
++	if !negotiationErr.IsSessionRejected() {
++		t.Fatalf("IsSessionRejected() = false, want true for %v", err)
++	}
++	if !strings.Contains(err.Error(), "401") {
++		t.Fatalf("error = %q, want 401 status", err.Error())
++	}
++}
++
++func TestXDialSetupTunnelHotReconnectRejectsEmptySessionToken(t *testing.T) {
++	installRPCTestState(t)
++	gw := startMockReconnectGateway(t, "tok-valid")
++	auth.Prof.Host = gw.addr()
++	session.Sess.SessionToken = "   "
++
++	if err := SetupTunnel(true); err == nil {
++		t.Fatal("expected error for blank session token")
++	}
++	posts, connects, _, _ := gw.snapshot()
++	if posts != 0 || connects != 0 {
++		t.Fatalf("blank token still dialed gateway: posts=%d connects=%d", posts, connects)
++	}
++}
++
++func TestXDialInitAuthClearsStaleSessionToken(t *testing.T) {
++	installRPCTestState(t)
++	auth.Prof.Host = "127.0.0.1:1"
++	if err := configureConnectionProfile(auth.Prof); err != nil {
++		t.Fatal(err)
++	}
++	session.Sess.SessionToken = "stale-token"
++	_ = auth.InitAuth()
++	if session.Sess.SessionToken != "" {
++		t.Fatalf("InitAuth left stale SessionToken = %q", session.Sess.SessionToken)
++	}
++}
+diff --git a/session/session.go b/session/session.go
+index e254507..fef1aec 100644
+--- a/session/session.go
++++ b/session/session.go
+@@ -265,12 +265,14 @@ func (cSess *ConnSession) Close() {
+ 		if cSess.DtlsConnected.Load() {
+ 			cSess.DSess.Close()
+ 		}
+-		close(cSess.CloseChan)
++		var closeSessionChan chan struct{}
+ 		if cSess.Sess != nil && cSess.Sess.CSess == cSess {
+ 			cSess.Sess.CSess = nil
+-			if cSess.sessionCloseChan != nil {
+-				close(cSess.sessionCloseChan)
+-			}
++			closeSessionChan = cSess.sessionCloseChan
++		}
++		close(cSess.CloseChan)
++		if closeSessionChan != nil {
++			close(closeSessionChan)
+ 		}
+ 	})
+ }
+diff --git a/vpn/tunnel.go b/vpn/tunnel.go
+index e6b3381..ffb3509 100644
+--- a/vpn/tunnel.go
++++ b/vpn/tunnel.go
+@@ -86,7 +86,10 @@ func SetupTunnel() error {
+ 	if resp.StatusCode != http.StatusOK {
+ 		_ = resp.Body.Close()
+ 		auth.AbortHandshake()
+-		return fmt.Errorf("tunnel negotiation failed %s", resp.Status)
++		return &TunnelNegotiationError{
++			StatusCode: resp.StatusCode,
++			Status:     resp.Status,
++		}
+ 	}
+ 	// 协商成功，读取服务端返回的配置
+ 	// https://datatracker.ietf.org/doc/html/draft-mavrogiannopoulos-openconnect-03#section-2.1.3
+@@ -147,6 +150,27 @@ func SetupTunnel() error {
+ 	return err
+ }
+ 
++// TunnelNegotiationError represents a non-200 HTTP response to CONNECT /CSCOSSLC/tunnel.
++type TunnelNegotiationError struct {
++	StatusCode int
++	Status     string
++}
++
++func (e *TunnelNegotiationError) Error() string {
++	return fmt.Sprintf("tunnel negotiation failed %s", e.Status)
++}
++
++// HTTPStatusCode returns the gateway's HTTP status code.
++func (e *TunnelNegotiationError) HTTPStatusCode() int {
++	return e.StatusCode
++}
++
++// IsSessionRejected reports whether the gateway explicitly rejected the
++// presented webvpn session cookie (HTTP 401).
++func (e *TunnelNegotiationError) IsSessionRejected() bool {
++	return e.StatusCode == http.StatusUnauthorized
++}
++
+ func tunnelHandshakeError(stage string, err error) error {
+ 	var netErr net.Error
+ 	if errors.As(err, &netErr) && netErr.Timeout() {
+diff --git a/vpn/xdial_reconnect_test.go b/vpn/xdial_reconnect_test.go
+new file mode 100644
+index 0000000..4d2092b
+--- /dev/null
++++ b/vpn/xdial_reconnect_test.go
+@@ -0,0 +1,96 @@
++package vpn
++
++import (
++	"bufio"
++	"errors"
++	"io"
++	"net/http"
++	"testing"
++	"time"
++
++	"sslcon/auth"
++)
++
++func TestXDialSetupTunnelRejectsExpiredCookieWithTypedError(t *testing.T) {
++	cases := []struct {
++		name           string
++		statusLine     string
++		wantStatusCode int
++		wantRejected   bool
++		wantMessage    string
++	}{
++		{
++			name:           "401 cookie rejected",
++			statusLine:     "401 Cookie is not acceptable",
++			wantStatusCode: http.StatusUnauthorized,
++			wantRejected:   true,
++			wantMessage:    "tunnel negotiation failed 401 Cookie is not acceptable",
++		},
++		{
++			name:           "401 unauthorized",
++			statusLine:     "401 Unauthorized",
++			wantStatusCode: http.StatusUnauthorized,
++			wantRejected:   true,
++			wantMessage:    "tunnel negotiation failed 401 Unauthorized",
++		},
++		{
++			name:           "403 forbidden is not cookie expiration",
++			statusLine:     "403 Forbidden",
++			wantStatusCode: http.StatusForbidden,
++			wantRejected:   false,
++			wantMessage:    "tunnel negotiation failed 403 Forbidden",
++		},
++		{
++			name:           "503 unavailable is not cookie expiration",
++			statusLine:     "503 Service Unavailable",
++			wantStatusCode: http.StatusServiceUnavailable,
++			wantRejected:   false,
++			wantMessage:    "tunnel negotiation failed 503 Service Unavailable",
++		},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			client, server := tunnelTLSPipe(t)
++			defer installTunnelTestConnection(t, client)()
++
++			serverErr := make(chan error, 1)
++			go func() {
++				_, err := http.ReadRequest(bufio.NewReader(server))
++				if err != nil {
++					serverErr <- err
++					return
++				}
++				_, err = server.Write([]byte("HTTP/1.1 " + tc.statusLine + "\r\nContent-Length: 0\r\n\r\n"))
++				serverErr <- err
++				_, _ = io.Copy(io.Discard, server)
++			}()
++
++			if err := auth.BeginHandshake(time.Second); err != nil {
++				t.Fatalf("BeginHandshake() error = %v", err)
++			}
++			err := SetupTunnel()
++			if err == nil {
++				t.Fatal("expected tunnel negotiation error")
++			}
++			if err.Error() != tc.wantMessage {
++				t.Fatalf("error = %q, want %q", err.Error(), tc.wantMessage)
++			}
++			assertNoTunnelSecrets(t, err)
++
++			var negotiationErr *TunnelNegotiationError
++			if !errors.As(err, &negotiationErr) {
++				t.Fatalf("error %T is not *TunnelNegotiationError", err)
++			}
++			if negotiationErr.HTTPStatusCode() != tc.wantStatusCode {
++				t.Fatalf("HTTPStatusCode() = %d, want %d", negotiationErr.HTTPStatusCode(), tc.wantStatusCode)
++			}
++			if negotiationErr.IsSessionRejected() != tc.wantRejected {
++				t.Fatalf("IsSessionRejected() = %v, want %v", negotiationErr.IsSessionRejected(), tc.wantRejected)
++			}
++			if sErr := <-serverErr; sErr != nil {
++				t.Fatalf("mock server error = %v", sErr)
++			}
++		})
++	}
++}
