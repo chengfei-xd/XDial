@@ -494,10 +494,10 @@ index e6b3381..d17bb7b 100644
  	// }
 diff --git a/vpn/xdial_mtu.go b/vpn/xdial_mtu.go
 new file mode 100644
-index 0000000..c95de15
+index 0000000..b9386e8
 --- /dev/null
 +++ b/vpn/xdial_mtu.go
-@@ -0,0 +1,512 @@
+@@ -0,0 +1,553 @@
 +package vpn
 +
 +import (
@@ -744,10 +744,10 @@ index 0000000..c95de15
 +		return false
 +	}
 +	payload := packet[1:]
-+	if len(payload) == 0 {
-+		// Some gateways strip DPD payload and reply with a bare 1-byte DPD-RESP.
-+		return true
-+	}
++	// Bare 1-byte DPD-RESP frames carry neither sequence nor payload length,
++	// so a delayed duplicate from an earlier retry cannot be distinguished
++	// from a confirmation of a larger probe. Require an echoed payload whose
++	// length matches the probed MTU (and seq/len when our magic header is echoed).
 +	if len(payload) != expectedSize {
 +		return false
 +	}
@@ -758,6 +758,66 @@ index 0000000..c95de15
 +	}
 +	// Peer echoed a payload of the exact probed length with modified bytes.
 +	return true
++}
++
++// deliverProbeInboundData forwards a DATA packet received during MTU probing
++// into PayloadIn without letting a full channel stall past the probe deadline.
++// If the channel remains full until deadline, the IP packet is dropped and its
++// pooled buffer is returned so probe budgeting and DTLS readiness stay bounded.
++func deliverProbeInboundData(
++	cSess *session.ConnSession,
++	data []byte,
++	deadline time.Time,
++) error {
++	if cSess == nil || cSess.PayloadIn == nil || len(data) == 0 {
++		return nil
++	}
++	pl := getPayloadBuffer()
++	if len(data) > cap(pl.Data) {
++		putPayloadBuffer(pl)
++		return nil
++	}
++	pl.Data = pl.Data[:len(data)]
++	copy(pl.Data, data)
++
++	select {
++	case cSess.PayloadIn <- pl:
++		return nil
++	default:
++	}
++
++	if isSessionClosed(cSess) {
++		putPayloadBuffer(pl)
++		return errDTLSProbeClosed
++	}
++
++	remaining := time.Until(deadline)
++	if remaining <= 0 {
++		putPayloadBuffer(pl)
++		return nil
++	}
++	timer := time.NewTimer(remaining)
++	defer timer.Stop()
++
++	if cSess.CloseChan != nil {
++		select {
++		case cSess.PayloadIn <- pl:
++			return nil
++		case <-cSess.CloseChan:
++			putPayloadBuffer(pl)
++			return errDTLSProbeClosed
++		case <-timer.C:
++			putPayloadBuffer(pl)
++			return nil
++		}
++	}
++	select {
++	case cSess.PayloadIn <- pl:
++		return nil
++	case <-timer.C:
++		putPayloadBuffer(pl)
++		return nil
++	}
 +}
 +
 +func isTimeoutError(err error) bool {
@@ -852,29 +912,10 @@ index 0000000..c95de15
 +				if matchesDTLSProbeResponse(readBuf[:n], payloadSize, seq) {
 +					return dtlsProbeOutcomeOK, nil
 +				}
-+			case 0x00: // DATA received during probe: forward without dropping
-+				if cSess != nil && cSess.PayloadIn != nil && n > 1 {
-+					pl := getPayloadBuffer()
-+					dataLen := n - 1
-+					if dataLen > cap(pl.Data) {
-+						putPayloadBuffer(pl)
-+						continue
-+					}
-+					pl.Data = pl.Data[:dataLen]
-+					copy(pl.Data, readBuf[1:n])
-+					if cSess.CloseChan != nil {
-+						select {
-+						case cSess.PayloadIn <- pl:
-+						case <-cSess.CloseChan:
-+							putPayloadBuffer(pl)
-+							return dtlsProbeOutcomeBudgetExhausted, errDTLSProbeClosed
-+						}
-+					} else {
-+						select {
-+						case cSess.PayloadIn <- pl:
-+						default:
-+							putPayloadBuffer(pl)
-+						}
++			case 0x00: // DATA received during probe: forward with bounded deadline
++				if n > 1 {
++					if err := deliverProbeInboundData(cSess, readBuf[1:n], attemptDeadline); err != nil {
++						return dtlsProbeOutcomeBudgetExhausted, err
 +					}
 +				}
 +			case 0x03: // Peer DPD-REQ during probe: reply promptly
@@ -1184,10 +1225,10 @@ index 0000000..96506db
 +}
 diff --git a/vpn/xdial_mtu_test.go b/vpn/xdial_mtu_test.go
 new file mode 100644
-index 0000000..fa5df7e
+index 0000000..7f9b425
 --- /dev/null
 +++ b/vpn/xdial_mtu_test.go
-@@ -0,0 +1,545 @@
+@@ -0,0 +1,637 @@
 +package vpn
 +
 +import (
@@ -1596,21 +1637,17 @@ index 0000000..fa5df7e
 +	}
 +}
 +
-+func TestProbeDTLSPathMTUSupportsBareDPDRespAndIgnoresStaleSeq(t *testing.T) {
-+	const limit = 1100
++func TestProbeDTLSPathMTURejectsBareDPDRespWithDelayedDuplicate(t *testing.T) {
++	const realLimit = 900
 +	var conn *mockDTLSProbeConn
 +	conn = newMockDTLSProbeConn(func(p []byte) error {
 +		if p[0] != 0x03 {
 +			return nil
 +		}
-+		if len(p)-1 <= limit {
-+			// Inject a stale response with mismatched seq before the real bare 1-byte DPD-RESP.
-+			stale := make([]byte, 1+dtlsProbeHeaderSize)
-+			stale[0] = 0x04
-+			copy(stale[1:5], dtlsProbeMagic)
-+			binary.BigEndian.PutUint16(stale[5:7], 0xffff)
-+			binary.BigEndian.PutUint16(stale[7:9], uint16(len(p)-1))
-+			conn.push(stale)
++		if len(p)-1 <= realLimit {
++			// Gateway strips DPD payload and emits two bare 1-byte DPD-RESP
++			// frames (simulating a delayed duplicate from an earlier retry).
++			conn.push([]byte{0x04})
 +			conn.push([]byte{0x04})
 +		}
 +		return nil
@@ -1621,9 +1658,105 @@ index 0000000..fa5df7e
 +	if err != nil {
 +		t.Fatalf("probeDTLSPathMTU error: %v", err)
 +	}
-+	if !probed || mtu > limit || mtu < limit-cfg.StepTolerance {
-+		t.Fatalf("bare DPD-RESP probe = (%d, %t), want in [%d, %d]",
-+			mtu, probed, limit-cfg.StepTolerance, limit)
++	if probed {
++		t.Fatalf("expected probed=false for bare uncorrelatable DPD-RESP, got mtu=%d", mtu)
++	}
++	if mtu != 1399 {
++		t.Fatalf("fallback MTU = %d, want upper 1399", mtu)
++	}
++}
++
++func TestProbeDTLSPathMTUIgnoresDelayedDuplicateFromEarlierProbe(t *testing.T) {
++	const pathLimit = 1100
++	var (
++		mu             sync.Mutex
++		delayedMinResp []byte
++		conn           *mockDTLSProbeConn
++	)
++	conn = newMockDTLSProbeConn(func(p []byte) error {
++		if p[0] != 0x03 {
++			return nil
++		}
++		size := len(p) - 1
++		resp := append([]byte(nil), p...)
++		resp[0] = 0x04
++
++		mu.Lock()
++		defer mu.Unlock()
++		if size == 576 {
++			// Save a duplicate copy of the 576-byte response to replay later
++			// when the binary search probes an oversized packet.
++			delayedMinResp = append([]byte(nil), resp...)
++			conn.push(resp)
++			return nil
++		}
++		if size > pathLimit {
++			// Inject both a bare 1-byte DPD-RESP and the delayed 576-byte
++			// response while waiting for this oversized probe; neither may
++			// confirm size > pathLimit.
++			conn.push([]byte{0x04})
++			if delayedMinResp != nil {
++				conn.push(delayedMinResp)
++				delayedMinResp = nil
++			}
++			return nil
++		}
++		// Inject a mismatched-seq response of the same size before the real one.
++		staleSameLen := append([]byte(nil), resp...)
++		binary.BigEndian.PutUint16(staleSameLen[5:7], 0xffff)
++		conn.push(staleSameLen)
++		conn.push(resp)
++		return nil
++	})
++
++	cfg := fastProbeConfig(1399)
++	mtu, probed, err := probeDTLSPathMTU(conn, nil, cfg)
++	if err != nil {
++		t.Fatalf("probeDTLSPathMTU error: %v", err)
++	}
++	if !probed || mtu > pathLimit || mtu < pathLimit-cfg.StepTolerance {
++		t.Fatalf("converged MTU = (%d, %t), want in [%d, %d]",
++			mtu, probed, pathLimit-cfg.StepTolerance, pathLimit)
++	}
++}
++
++func TestProbeDTLSPathMTUDoesNotBlockWhenPayloadInIsFull(t *testing.T) {
++	testPool := installDeterministicPayloadPool(t)
++	cSess := &session.ConnSession{
++		CloseChan: make(chan struct{}),
++		PayloadIn: make(chan *proto.Payload, 1),
++	}
++	defer close(cSess.CloseChan)
++	// Fill PayloadIn so forwarding DATA would block forever without a deadline.
++	cSess.PayloadIn <- &proto.Payload{Type: 0x00, Data: []byte{0x45}}
++
++	var conn *mockDTLSProbeConn
++	conn = newMockDTLSProbeConn(func(p []byte) error {
++		if p[0] == 0x03 {
++			conn.push([]byte{0x00, 0x45, 0x00, 0x00, 0x14})
++		}
++		return nil
++	})
++
++	cfg := fastProbeConfig(1399)
++	cfg.AttemptTimeout = 20 * time.Millisecond
++	cfg.Retries = 0
++	cfg.TotalTimeout = 80 * time.Millisecond
++
++	start := time.Now()
++	mtu, probed, err := probeDTLSPathMTU(conn, cSess, cfg)
++	elapsed := time.Since(start)
++	if err != nil {
++		t.Fatalf("probeDTLSPathMTU error: %v", err)
++	}
++	if probed || mtu != 1399 {
++		t.Fatalf("probeDTLSPathMTU = (%d, %t), want (1399, false)", mtu, probed)
++	}
++	if elapsed > 300*time.Millisecond {
++		t.Fatalf("full PayloadIn stalled probe for %v (exceeded total budget)", elapsed)
++	}
++	if wantPuts := conn.writeCount(); testPool.puts != wantPuts {
++		t.Fatalf("pooled payload buffers leaked: puts=%d want=%d", testPool.puts, wantPuts)
 +	}
 +}
 +

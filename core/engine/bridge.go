@@ -143,16 +143,44 @@ func NewVPNBridge(vpnAddr string, mtu int) (*VPNBridge, error) {
 // dynamic MTU updates from the AnyConnect session when supported.
 func (b *VPNBridge) Start(cSess *session.ConnSession) {
 	if subscriber, ok := any(cSess).(anyConnectMTUSubscriber); ok {
-		currentMTU, stop := subscriber.XDialWatchMTU(func(mtu int) {
-			b.SetMTU(mtu)
-		})
-		if currentMTU > 0 {
-			b.SetMTU(currentMTU)
-		}
-		b.bindMTUWatchStop(stop)
+		reader, _ := any(cSess).(anyConnectEffectiveMTUReader)
+		b.attachMTUWatcher(subscriber, reader)
 	}
 	go b.vpnToStack(cSess)
 	go b.stackToVPN(cSess)
+}
+
+func (b *VPNBridge) attachMTUWatcher(
+	subscriber anyConnectMTUSubscriber,
+	reader anyConnectEffectiveMTUReader,
+) {
+	var (
+		syncMu       sync.Mutex
+		callbackSeen bool
+	)
+	currentMTU, stop := subscriber.XDialWatchMTU(func(mtu int) {
+		syncMu.Lock()
+		defer syncMu.Unlock()
+		callbackSeen = true
+		if reader != nil {
+			if latest := reader.XDialEffectiveMTU(); latest > 0 {
+				mtu = latest
+			}
+		}
+		b.SetMTU(mtu)
+	})
+	syncMu.Lock()
+	if reader != nil {
+		if latest := reader.XDialEffectiveMTU(); latest > 0 {
+			b.SetMTU(latest)
+		} else if !callbackSeen && currentMTU > 0 {
+			b.SetMTU(currentMTU)
+		}
+	} else if !callbackSeen && currentMTU > 0 {
+		b.SetMTU(currentMTU)
+	}
+	syncMu.Unlock()
+	b.bindMTUWatchStop(stop)
 }
 
 func (b *VPNBridge) bindMTUWatchStop(stop func()) {

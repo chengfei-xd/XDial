@@ -331,3 +331,80 @@ func TestVPNBridgeSyncsMTUFromConnSessionLifecycle(t *testing.T) {
 		}
 	})
 }
+
+type interleavingMTUSubscriber struct {
+	initialMTU int
+	onWatch    func(callback func(int))
+	stopped    bool
+}
+
+func (s *interleavingMTUSubscriber) XDialWatchMTU(callback func(int)) (int, func()) {
+	if s.onWatch != nil {
+		s.onWatch(callback)
+	}
+	return s.initialMTU, func() {
+		s.stopped = true
+	}
+}
+
+type staticMTUReader struct {
+	mtu atomic.Int32
+}
+
+func (r *staticMTUReader) XDialEffectiveMTU() int {
+	return int(r.mtu.Load())
+}
+
+func TestVPNBridgeAttachMTUWatcherDoesNotOverwriteCallbackWithStaleInitial(t *testing.T) {
+	t.Run("subscriber-only-callback-before-initial-apply", func(t *testing.T) {
+		bridge, err := NewVPNBridge("10.0.0.2", 1399)
+		if err != nil {
+			t.Fatalf("NewVPNBridge: %v", err)
+		}
+		sub := &interleavingMTUSubscriber{
+			initialMTU: 1399,
+			onWatch: func(cb func(int)) {
+				// Simulate DTLS probe lowering MTU via callback before Start
+				// gets to apply the stale currentMTU returned by XDialWatchMTU.
+				cb(1214)
+			},
+		}
+		bridge.attachMTUWatcher(sub, nil)
+		if got := bridge.MTU(); got != 1214 {
+			t.Fatalf("bridge MTU = %d, want 1214 (stale initial 1399 must not overwrite)", got)
+		}
+		bridge.Close()
+		if !sub.stopped {
+			t.Fatal("expected Close to invoke MTU watch stop callback")
+		}
+	})
+
+	t.Run("reader-resolves-out-of-order-callbacks", func(t *testing.T) {
+		bridge, err := NewVPNBridge("10.0.0.2", 1399)
+		if err != nil {
+			t.Fatalf("NewVPNBridge: %v", err)
+		}
+		defer bridge.Close()
+
+		reader := &staticMTUReader{}
+		reader.mtu.Store(1214)
+		var captured func(int)
+		sub := &interleavingMTUSubscriber{
+			initialMTU: 1399,
+			onWatch: func(cb func(int)) {
+				captured = cb
+				cb(1214)
+			},
+		}
+		bridge.attachMTUWatcher(sub, reader)
+		if got := bridge.MTU(); got != 1214 {
+			t.Fatalf("bridge MTU after initial sync = %d, want 1214", got)
+		}
+		// Even if an earlier callback arrives late with a stale value, reader
+		// keeps the bridge aligned to the latest authoritative session MTU.
+		captured(1334)
+		if got := bridge.MTU(); got != 1214 {
+			t.Fatalf("bridge MTU after stale late callback = %d, want 1214", got)
+		}
+	})
+}
