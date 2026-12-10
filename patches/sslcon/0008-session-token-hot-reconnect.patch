@@ -42,7 +42,7 @@ index 96d552a..26cac72 100644
  		AbortHandshake()
  		return err
 diff --git a/base/config.go b/base/config.go
-index b6371d9..361bfc4 100644
+index cb128b5..5eb9940 100644
 --- a/base/config.go
 +++ b/base/config.go
 @@ -25,11 +25,16 @@ func (c *ClientConfig) SetXDialForceDPD(seconds int) {

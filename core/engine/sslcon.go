@@ -15,9 +15,33 @@ import (
 )
 
 const (
-	forcedAnyConnectDPDSeconds    = 5
+	desktopAnyConnectDPDSeconds   = 5
+	mobileAnyConnectDPDSeconds    = 30
 	defaultAnyConnectAgentVersion = "4.10.07062"
 )
+
+// forcedAnyConnectDPDSeconds returns the platform upper-bound DPD interval in
+// seconds. Desktop platforms and AC-powered tvOS keep the aggressive 5s
+// cadence for fast blackhole detection; battery-powered mobile platforms
+// (iOS without tvos, Android) relax the cap to 30s to avoid waking the
+// cellular baseband and background extension process unnecessarily while idle.
+func forcedAnyConnectDPDSeconds() int {
+	return forcedAnyConnectDPDSecondsForPlatform(runtime.GOOS, isTVOSBuild)
+}
+
+func forcedAnyConnectDPDSecondsForPlatform(goos string, isTVOS bool) int {
+	switch goos {
+	case "android":
+		return mobileAnyConnectDPDSeconds
+	case "ios":
+		if isTVOS {
+			return desktopAnyConnectDPDSeconds
+		}
+		return mobileAnyConnectDPDSeconds
+	default:
+		return desktopAnyConnectDPDSeconds
+	}
+}
 
 type anyConnectDPDConfigurator interface {
 	SetXDialForceDPD(seconds int)
@@ -295,7 +319,7 @@ func configureAnyConnectClient(allowInsecure bool) error {
 			"AnyConnect runtime does not support the required DPD policy",
 		)
 	}
-	dpdConfig.SetXDialForceDPD(forcedAnyConnectDPDSeconds)
+	dpdConfig.SetXDialForceDPD(forcedAnyConnectDPDSeconds())
 	versionConfig, ok := any(base.Cfg).(anyConnectClientVersionConfigurator)
 	if !ok {
 		return fmt.Errorf(
