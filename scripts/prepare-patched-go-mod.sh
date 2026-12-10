@@ -507,6 +507,12 @@ grep -Fq 'func (c *ClientConfig) SetXDialClientVersion(version string)' \
 	"${patched_sslcon_dir}/base/config.go"
 grep -Fq 'func TestSetCommonHeaderAppendsXDialToken(' \
 	"${patched_sslcon_dir}/utils/xdial_user_agent_test.go"
+grep -Fq 'func nextXDialTransportDeadline(' \
+	"${patched_sslcon_dir}/session/xdial_liveness.go"
+grep -Fq 'func TestXDialEffectiveDPDCapsWithoutRelaxingServerInterval(' \
+	"${patched_sslcon_dir}/session/xdial_liveness_test.go"
+grep -Fq 'func TestXDialLivenessLoopWakesOnDeadlineAndDeclaresTimeout(' \
+	"${patched_sslcon_dir}/session/xdial_liveness_test.go"
 
 GOWORK=off GOFLAGS= go mod edit \
 	-modfile="${staging_dir}/xdial.mod" \

@@ -1,0 +1,541 @@
+diff --git a/base/config.go b/base/config.go
+index b6371d9..cb128b5 100644
+--- a/base/config.go
++++ b/base/config.go
+@@ -18,9 +18,9 @@ type ClientConfig struct {
+ 	xdialClientVersion string
+ }
+ 
+-// SetXDialForceDPD sets the client-owned dead-peer interval before a session
+-// is created. A positive value overrides the intervals advertised by the
+-// server, matching OpenConnect's force-dpd policy boundary.
++// SetXDialForceDPD sets the client-owned upper bound for the dead-peer
++// interval before a session is created. A positive value caps the interval
++// advertised by the server without relaxing a smaller server-negotiated value.
+ func (c *ClientConfig) SetXDialForceDPD(seconds int) {
+ 	if seconds < 0 {
+ 		seconds = 0
+diff --git a/session/xdial_liveness.go b/session/xdial_liveness.go
+index 28bc158..2c12078 100644
+--- a/session/xdial_liveness.go
++++ b/session/xdial_liveness.go
+@@ -31,6 +31,7 @@ type xdialTransportLiveness struct {
+ 	lastFrame           time.Time
+ 	lastWrite           time.Time
+ 	lastDPDWritten      time.Time
++	lastDPDDropped      time.Time
+ 	lastDPDResponse     time.Time
+ 	dpdQueued           bool
+ 	dpdRequestsQueued   uint64
+@@ -66,6 +67,7 @@ type xdialLiveness struct {
+ 	tls         xdialTransportLiveness
+ 	dtls        xdialTransportLiveness
+ 	closeReason *xdialCloseReason
++	wake        chan struct{}
+ 	now         func() time.Time
+ }
+ 
+@@ -174,7 +176,8 @@ func newXDialLiveness(cSess *ConnSession, header http.Header) *xdialLiveness {
+ 			negotiatedKeepalive: cSess.DTLSKeepaliveTime,
+ 			effectiveDPD:        dtlsDPD,
+ 		},
+-		now: time.Now,
++		wake: make(chan struct{}, 1),
++		now:  time.Now,
+ 	}
+ }
+ 
+@@ -209,13 +212,50 @@ func xdialRekeyMethod(value string) string {
+ }
+ 
+ func effectiveXDialDPD(force time.Duration, negotiatedSeconds int) time.Duration {
++	var negotiated time.Duration
++	if negotiatedSeconds > 0 {
++		negotiated = time.Duration(negotiatedSeconds) * time.Second
++	}
++	if force > 0 && negotiated > 0 {
++		if negotiated < force {
++			return negotiated
++		}
++		return force
++	}
+ 	if force > 0 {
+ 		return force
+ 	}
+-	if negotiatedSeconds > 0 {
+-		return time.Duration(negotiatedSeconds) * time.Second
++	return negotiated
++}
++
++func xdialDPDRetryInterval(effectiveDPD time.Duration) time.Duration {
++	retry := time.Duration(int64(effectiveDPD/time.Second)/2) * time.Second
++	if retry < time.Second {
++		if effectiveDPD > 0 && effectiveDPD < time.Second {
++			if half := effectiveDPD / 2; half > 0 {
++				return half
++			}
++		}
++		retry = time.Second
++	}
++	return retry
++}
++
++func (s *xdialTransportLiveness) lastDPDAttempt() time.Time {
++	if s.lastDPDDropped.After(s.lastDPDWritten) {
++		return s.lastDPDDropped
++	}
++	return s.lastDPDWritten
++}
++
++func (l *xdialLiveness) signalWake() {
++	if l == nil || l.wake == nil {
++		return
++	}
++	select {
++	case l.wake <- struct{}{}:
++	default:
+ 	}
+-	return 0
+ }
+ 
+ func (cSess *ConnSession) XDialStartLiveness() {
+@@ -226,43 +266,148 @@ func (cSess *ConnSession) XDialStartLiveness() {
+ }
+ 
+ func (cSess *ConnSession) xdialLivenessLoop() {
+-	tick := time.Second
+-	if force := cSess.xdial.forceDPD; force > 0 && force < tick {
+-		tick = force
++	liveness := cSess.xdial
++	if liveness == nil {
++		return
+ 	}
+-	ticker := time.NewTicker(tick)
+-	defer ticker.Stop()
+-	for {
+-		select {
+-		case now := <-ticker.C:
+-			result := cSess.xdial.step(now)
+-			for _, action := range result.actions {
+-				cSess.enqueueXDialControl(action)
++	var timer *time.Timer
++	var timerC <-chan time.Time
++	stopTimer := func() {
++		if timer == nil {
++			return
++		}
++		if !timer.Stop() {
++			select {
++			case <-timer.C:
++			default:
+ 			}
+-			if result.dtlsDead {
+-				cSess.xdialRecordTransportFailure(
+-					xdialDTLS,
+-					"dtls-dpd-timeout",
+-				)
+-				if cSess.DSess != nil {
+-					cSess.DSess.Close()
++		}
++		timerC = nil
++	}
++	defer stopTimer()
++
++	for {
++		now := liveness.now()
++		delay, ok := liveness.nextWakeDelay(now)
++		if ok {
++			if delay <= 0 {
++				select {
++				case <-cSess.CloseChan:
++					return
++				default:
++				}
++				if cSess.runXDialLivenessStep(now) {
++					return
+ 				}
++				continue
+ 			}
+-			if result.tlsDead {
+-				cSess.XDialCloseWithReason(
+-					"tls-dpd-timeout",
+-					xdialTLS,
+-					"liveness",
+-					"timeout",
+-				)
++			if timer == nil {
++				timer = time.NewTimer(delay)
++			} else {
++				timer.Reset(delay)
++			}
++			timerC = timer.C
++		} else {
++			stopTimer()
++		}
++
++		select {
++		case <-timerC:
++			timerC = nil
++			if cSess.runXDialLivenessStep(liveness.now()) {
+ 				return
+ 			}
++		case <-liveness.wake:
++			stopTimer()
+ 		case <-cSess.CloseChan:
+ 			return
+ 		}
+ 	}
+ }
+ 
++func (cSess *ConnSession) runXDialLivenessStep(now time.Time) bool {
++	result := cSess.xdial.step(now)
++	for _, action := range result.actions {
++		cSess.enqueueXDialControl(action)
++	}
++	if result.dtlsDead {
++		cSess.xdialRecordTransportFailure(
++			xdialDTLS,
++			"dtls-dpd-timeout",
++		)
++		if cSess.DSess != nil {
++			cSess.DSess.Close()
++		}
++	}
++	if result.tlsDead {
++		cSess.XDialCloseWithReason(
++			"tls-dpd-timeout",
++			xdialTLS,
++			"liveness",
++			"timeout",
++		)
++		return true
++	}
++	return false
++}
++
++func (l *xdialLiveness) nextWakeDelay(now time.Time) (time.Duration, bool) {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++
++	var earliest time.Time
++	hasDeadline := false
++	for _, state := range []*xdialTransportLiveness{&l.tls, &l.dtls} {
++		deadline, ok := nextXDialTransportDeadline(now, state)
++		if !ok {
++			continue
++		}
++		if !hasDeadline || deadline.Before(earliest) {
++			earliest = deadline
++			hasDeadline = true
++		}
++	}
++	if !hasDeadline {
++		return 0, false
++	}
++	return earliest.Sub(now), true
++}
++
++func nextXDialTransportDeadline(
++	now time.Time,
++	state *xdialTransportLiveness,
++) (time.Time, bool) {
++	if !state.active || state.effectiveDPD <= 0 || state.lastFrame.IsZero() {
++		return time.Time{}, false
++	}
++	deadAt := state.lastFrame.Add(2 * state.effectiveDPD)
++	if !now.Before(deadAt) {
++		return deadAt, true
++	}
++	dpdAt := state.lastFrame.Add(state.effectiveDPD)
++	if now.Before(dpdAt) {
++		return dpdAt, true
++	}
++	retry := xdialDPDRetryInterval(state.effectiveDPD)
++	if state.dpdQueued {
++		candidate := now.Add(retry)
++		if candidate.Before(deadAt) {
++			return candidate, true
++		}
++		return deadAt, true
++	}
++	if lastAttempt := state.lastDPDAttempt(); !lastAttempt.IsZero() {
++		retryAt := lastAttempt.Add(retry)
++		if retryAt.After(now) {
++			if retryAt.Before(deadAt) {
++				return retryAt, true
++			}
++			return deadAt, true
++		}
++	}
++	return now, true
++}
++
+ func (l *xdialLiveness) step(now time.Time) xdialStepResult {
+ 	l.mu.Lock()
+ 	defer l.mu.Unlock()
+@@ -301,12 +446,9 @@ func stepXDialTransport(
+ 	if sinceFrame < state.effectiveDPD || state.dpdQueued {
+ 		return nil, false
+ 	}
+-	retry := time.Duration(int64(state.effectiveDPD/time.Second)/2) * time.Second
+-	if retry < time.Second {
+-		retry = time.Second
+-	}
+-	if !state.lastDPDWritten.IsZero() &&
+-		now.Sub(state.lastDPDWritten) < retry {
++	retry := xdialDPDRetryInterval(state.effectiveDPD)
++	if lastAttempt := state.lastDPDAttempt(); !lastAttempt.IsZero() &&
++		now.Sub(lastAttempt) < retry {
+ 		return nil, false
+ 	}
+ 	state.dpdQueued = true
+@@ -345,10 +487,12 @@ func (cSess *ConnSession) xdialRecordDropped(channel string) {
+ 	if cSess.xdial == nil {
+ 		return
+ 	}
++	now := cSess.xdial.now()
+ 	cSess.xdial.mu.Lock()
+ 	state := cSess.xdial.transport(channel)
+ 	state.dpdQueued = false
+ 	state.dpdRequestsDropped++
++	state.lastDPDDropped = now
+ 	cSess.xdial.mu.Unlock()
+ }
+ 
+@@ -427,6 +571,7 @@ func (cSess *ConnSession) XDialRecordTransportReady(channel string) {
+ 	state.lastFrame = now
+ 	state.lastFailureCode = ""
+ 	cSess.xdial.mu.Unlock()
++	cSess.xdial.signalWake()
+ }
+ 
+ func (cSess *ConnSession) xdialRecordTransportFailure(channel, code string) {
+diff --git a/session/xdial_liveness_test.go b/session/xdial_liveness_test.go
+index 5b190b1..b0e6ebf 100644
+--- a/session/xdial_liveness_test.go
++++ b/session/xdial_liveness_test.go
+@@ -384,6 +384,224 @@ func TestXDialErrorClassification(t *testing.T) {
+ 	}
+ }
+ 
++func TestXDialEffectiveDPDCapsWithoutRelaxingServerInterval(t *testing.T) {
++	cases := []struct {
++		name       string
++		force      time.Duration
++		negotiated int
++		want       time.Duration
++	}{
++		{name: "mobile caps larger server value", force: 30 * time.Second, negotiated: 120, want: 30 * time.Second},
++		{name: "mobile matches equal server value", force: 30 * time.Second, negotiated: 30, want: 30 * time.Second},
++		{name: "mobile keeps smaller server value", force: 30 * time.Second, negotiated: 15, want: 15 * time.Second},
++		{name: "mobile uses cap when server omits dpd", force: 30 * time.Second, negotiated: 0, want: 30 * time.Second},
++		{name: "desktop caps larger server value", force: 5 * time.Second, negotiated: 120, want: 5 * time.Second},
++		{name: "desktop keeps smaller server value", force: 5 * time.Second, negotiated: 3, want: 3 * time.Second},
++		{name: "unforced uses server value", force: 0, negotiated: 60, want: 60 * time.Second},
++		{name: "both unset stays disabled", force: 0, negotiated: 0, want: 0},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			if got := effectiveXDialDPD(tc.force, tc.negotiated); got != tc.want {
++				t.Fatalf("effectiveXDialDPD(%v, %d) = %v, want %v", tc.force, tc.negotiated, got, tc.want)
++			}
++		})
++	}
++
++	oldForce := base.Cfg.XDialForceDPD()
++	t.Cleanup(func() {
++		base.Cfg.SetXDialForceDPD(oldForce)
++	})
++	base.Cfg.SetXDialForceDPD(30)
++	header := http.Header{}
++	header.Set("X-CSTP-DPD", "15")
++	header.Set("X-DTLS-DPD", "10")
++	cSess := (&Session{}).NewConnSession(&header)
++	if cSess.xdial.tls.effectiveDPD != 15*time.Second ||
++		cSess.xdial.dtls.effectiveDPD != 10*time.Second {
++		t.Fatalf(
++			"effective DPD tls=%v dtls=%v, want 15s and 10s",
++			cSess.xdial.tls.effectiveDPD,
++			cSess.xdial.dtls.effectiveDPD,
++		)
++	}
++}
++
++func TestXDialNextWakeDelayTracksIdleRetryDropAndDeadlines(t *testing.T) {
++	oldForce := base.Cfg.XDialForceDPD()
++	t.Cleanup(func() {
++		base.Cfg.SetXDialForceDPD(oldForce)
++	})
++	base.Cfg.SetXDialForceDPD(30)
++	header := http.Header{}
++	header.Set("X-CSTP-DPD", "120")
++	header.Set("X-DTLS-DPD", "10")
++	cSess := (&Session{}).NewConnSession(&header)
++	liveness := cSess.xdial
++	started := liveness.tls.lastFrame
++
++	// Idle TLS session sleeps for the full 30s DPD interval instead of 1s ticks.
++	if delay, ok := liveness.nextWakeDelay(started); !ok || delay != 30*time.Second {
++		t.Fatalf("initial nextWakeDelay = (%v, %v), want (30s, true)", delay, ok)
++	}
++
++	// Inbound activity shifts the next wakeup forward without resetting to 1s.
++	liveness.now = func() time.Time { return started.Add(10 * time.Second) }
++	cSess.XDialRecordFrame(xdialTLS, 0x00)
++	if delay, ok := liveness.nextWakeDelay(started.Add(20 * time.Second)); !ok || delay != 20*time.Second {
++		t.Fatalf("post-frame nextWakeDelay = (%v, %v), want (20s, true)", delay, ok)
++	}
++
++	// At t=40s (30s after last frame), step queues a DPD; next wake waits retry=15s.
++	dpdAt := started.Add(40 * time.Second)
++	liveness.now = func() time.Time { return dpdAt }
++	if res := liveness.step(dpdAt); len(res.actions) != 1 {
++		t.Fatalf("step at dpdAt = %#v, want 1 action", res)
++	}
++	if delay, ok := liveness.nextWakeDelay(dpdAt); !ok || delay != 15*time.Second {
++		t.Fatalf("queued DPD nextWakeDelay = (%v, %v), want (15s, true)", delay, ok)
++	}
++
++	// Once written at t=40.5s, waking at t=55s schedules the remaining 500ms before retry.
++	liveness.now = func() time.Time { return dpdAt.Add(500 * time.Millisecond) }
++	cSess.XDialRecordWrite(xdialTLS, 0x03, nil)
++	if delay, ok := liveness.nextWakeDelay(dpdAt.Add(15 * time.Second)); !ok || delay != 500*time.Millisecond {
++		t.Fatalf("written DPD nextWakeDelay = (%v, %v), want (500ms, true)", delay, ok)
++	}
++
++	// Retry queued at t=55.5s caps the next wake at deadAt=70s (14.5s away, not 15s).
++	retryAt := dpdAt.Add(15*time.Second + 500*time.Millisecond)
++	liveness.now = func() time.Time { return retryAt }
++	if res := liveness.step(retryAt); len(res.actions) != 1 {
++		t.Fatalf("step at retryAt = %#v, want 1 retry action", res)
++	}
++	if delay, ok := liveness.nextWakeDelay(retryAt); !ok || delay != 14*time.Second+500*time.Millisecond {
++		t.Fatalf("retry DPD nextWakeDelay = (%v, %v), want (14.5s, true)", delay, ok)
++	}
++
++	// Dropped DPD on full queue backs off by retry (bounded by deadAt) instead of spinning.
++	cSess.xdialRecordDropped(xdialTLS)
++	if delay, ok := liveness.nextWakeDelay(retryAt); !ok || delay != 14*time.Second+500*time.Millisecond {
++		t.Fatalf("dropped DPD nextWakeDelay = (%v, %v), want (14.5s, true)", delay, ok)
++	}
++
++	// Enabling DTLS with a tighter server DPD (10s) brings the earliest deadline forward.
++	liveness.now = func() time.Time { return retryAt }
++	cSess.XDialRecordTransportReady(xdialDTLS)
++	if delay, ok := liveness.nextWakeDelay(retryAt); !ok || delay != 10*time.Second {
++		t.Fatalf("DTLS ready nextWakeDelay = (%v, %v), want (10s, true)", delay, ok)
++	}
++}
++
++func TestXDialLivenessLoopWakesOnDeadlineAndDeclaresTimeout(t *testing.T) {
++	oldForce := base.Cfg.XDialForceDPD()
++	t.Cleanup(func() {
++		base.Cfg.SetXDialForceDPD(oldForce)
++	})
++
++	t.Run("tls dpd and timeout", func(t *testing.T) {
++		base.Cfg.SetXDialForceDPD(30)
++		cSess := (&Session{}).NewConnSession(&http.Header{})
++		cSess.xdial.tls.effectiveDPD = 50 * time.Millisecond
++		cSess.xdial.tls.lastFrame = time.Now()
++
++		done := make(chan struct{})
++		go func() {
++			defer close(done)
++			cSess.xdialLivenessLoop()
++		}()
++
++		select {
++		case payload := <-cSess.PayloadOutTLS:
++			if payload.Type != 0x03 {
++				t.Fatalf("payload type = 0x%02x, want 0x03 DPD", payload.Type)
++			}
++			cSess.XDialRecordWrite(xdialTLS, 0x03, nil)
++		case <-time.After(time.Second):
++			t.Fatal("timed out waiting for TLS DPD")
++		}
++
++		select {
++		case <-cSess.CloseChan:
++		case <-time.After(time.Second):
++			t.Fatal("timed out waiting for TLS dead-peer timeout")
++		}
++		select {
++		case <-done:
++		case <-time.After(time.Second):
++			t.Fatal("liveness loop did not exit after TLS timeout")
++		}
++
++		var snapshot xdialDiagnosticsSnapshot
++		if err := json.Unmarshal([]byte(cSess.XDialDiagnosticsJSON()), &snapshot); err != nil {
++			t.Fatal(err)
++		}
++		if snapshot.Close == nil || snapshot.Close.Code != "tls-dpd-timeout" {
++			t.Fatalf("close reason = %#v, want tls-dpd-timeout", snapshot.Close)
++		}
++	})
++
++	t.Run("dtls ready interrupts long tls sleep", func(t *testing.T) {
++		base.Cfg.SetXDialForceDPD(30)
++		cSess := (&Session{}).NewConnSession(&http.Header{})
++		cSess.xdial.tls.effectiveDPD = 30 * time.Second
++		cSess.xdial.dtls.effectiveDPD = 40 * time.Millisecond
++
++		done := make(chan struct{})
++		go func() {
++			defer close(done)
++			cSess.xdialLivenessLoop()
++		}()
++		t.Cleanup(func() {
++			cSess.Close()
++			<-done
++		})
++
++		time.Sleep(15 * time.Millisecond)
++		cSess.XDialRecordTransportReady(xdialDTLS)
++
++		select {
++		case payload := <-cSess.PayloadOutDTLS:
++			if payload.Type != 0x03 {
++				t.Fatalf("DTLS payload type = 0x%02x, want 0x03 DPD", payload.Type)
++			}
++			cSess.XDialRecordWrite(xdialDTLS, 0x03, nil)
++		case <-time.After(time.Second):
++			t.Fatal("DTLS ready did not interrupt long TLS sleep")
++		}
++
++		select {
++		case <-cSess.DSess.CloseChan:
++		case <-time.After(time.Second):
++			t.Fatal("timed out waiting for DTLS dead-peer timeout")
++		}
++		select {
++		case <-cSess.CloseChan:
++			t.Fatal("DTLS timeout closed TLS session")
++		default:
++		}
++	})
++
++	t.Run("close exits immediately during long idle sleep", func(t *testing.T) {
++		base.Cfg.SetXDialForceDPD(30)
++		cSess := (&Session{}).NewConnSession(&http.Header{})
++		done := make(chan struct{})
++		go func() {
++			defer close(done)
++			cSess.xdialLivenessLoop()
++		}()
++
++		time.Sleep(15 * time.Millisecond)
++		cSess.Close()
++
++		select {
++		case <-done:
++		case <-time.After(time.Second):
++			t.Fatal("liveness loop did not exit promptly on Close")
++		}
++	})
++}
++
+ type timeoutError struct{}
+ 
+ func (*timeoutError) Error() string   { return "timeout" }
