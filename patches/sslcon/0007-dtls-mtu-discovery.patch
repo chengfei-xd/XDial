@@ -1,0 +1,1735 @@
+diff --git a/session/session.go b/session/session.go
+index e254507..35c729c 100644
+--- a/session/session.go
++++ b/session/session.go
+@@ -81,6 +81,7 @@ type ConnSession struct {
+ 
+ 	sessionCloseChan chan struct{}
+ 	xdial            *xdialLiveness
++	xdialMTU         *xdialMTUState
+ }
+ 
+ type DtlsSession struct {
+@@ -161,6 +162,7 @@ func (sess *Session) NewConnSession(header *http.Header) *ConnSession {
+ 	}
+ 
+ 	cSess.xdial = newXDialLiveness(cSess, *header)
++	cSess.xdialMTU = newXDialMTUState(cSess.MTU, *header)
+ 	return cSess
+ }
+ 
+@@ -265,6 +267,7 @@ func (cSess *ConnSession) Close() {
+ 		if cSess.DtlsConnected.Load() {
+ 			cSess.DSess.Close()
+ 		}
++		cSess.xdialCloseMTU()
+ 		close(cSess.CloseChan)
+ 		if cSess.Sess != nil && cSess.Sess.CSess == cSess {
+ 			cSess.Sess.CSess = nil
+diff --git a/session/xdial_mtu.go b/session/xdial_mtu.go
+new file mode 100644
+index 0000000..eba8820
+--- /dev/null
++++ b/session/xdial_mtu.go
+@@ -0,0 +1,191 @@
++package session
++
++import (
++	"net/http"
++	"strconv"
++	"strings"
++	"sync"
++)
++
++type xdialMTUWatcher struct {
++	id uint64
++	fn func(int)
++}
++
++type xdialMTUState struct {
++	mu            sync.Mutex
++	cstpMTU       int
++	baseMTU       int
++	serverDTLSMTU int
++	effectiveMTU  int
++	nextID        uint64
++	watchers      []xdialMTUWatcher
++	closed        bool
++}
++
++func newXDialMTUState(cstpMTU int, header http.Header) *xdialMTUState {
++	if cstpMTU < 0 {
++		cstpMTU = 0
++	}
++	return &xdialMTUState{
++		cstpMTU:       cstpMTU,
++		baseMTU:       parsePositiveMTUHeader(header, "X-CSTP-Base-MTU"),
++		serverDTLSMTU: parsePositiveMTUHeader(header, "X-DTLS-MTU"),
++		effectiveMTU:  cstpMTU,
++	}
++}
++
++func parsePositiveMTUHeader(header http.Header, name string) int {
++	if header == nil {
++		return 0
++	}
++	raw := strings.TrimSpace(header.Get(name))
++	if raw == "" {
++		return 0
++	}
++	value, err := strconv.Atoi(raw)
++	if err != nil || value <= 0 {
++		return 0
++	}
++	return value
++}
++
++// XDialCSTPMTU returns the initial CSTP MTU negotiated during CONNECT.
++func (cSess *ConnSession) XDialCSTPMTU() int {
++	if cSess == nil {
++		return 0
++	}
++	if cSess.xdialMTU == nil {
++		return cSess.MTU
++	}
++	cSess.xdialMTU.mu.Lock()
++	defer cSess.xdialMTU.mu.Unlock()
++	return cSess.xdialMTU.cstpMTU
++}
++
++// XDialBaseMTU returns the server-reported X-CSTP-Base-MTU, or 0 if absent.
++func (cSess *ConnSession) XDialBaseMTU() int {
++	if cSess == nil || cSess.xdialMTU == nil {
++		return 0
++	}
++	cSess.xdialMTU.mu.Lock()
++	defer cSess.xdialMTU.mu.Unlock()
++	return cSess.xdialMTU.baseMTU
++}
++
++// XDialServerDTLSMTU returns the server-reported X-DTLS-MTU, or 0 if absent.
++func (cSess *ConnSession) XDialServerDTLSMTU() int {
++	if cSess == nil || cSess.xdialMTU == nil {
++		return 0
++	}
++	cSess.xdialMTU.mu.Lock()
++	defer cSess.xdialMTU.mu.Unlock()
++	return cSess.xdialMTU.serverDTLSMTU
++}
++
++// XDialEffectiveMTU returns the current effective tunnel payload MTU.
++func (cSess *ConnSession) XDialEffectiveMTU() int {
++	if cSess == nil {
++		return 0
++	}
++	if cSess.xdialMTU == nil {
++		return cSess.MTU
++	}
++	cSess.xdialMTU.mu.Lock()
++	defer cSess.xdialMTU.mu.Unlock()
++	if cSess.xdialMTU.effectiveMTU > 0 {
++		return cSess.xdialMTU.effectiveMTU
++	}
++	return cSess.MTU
++}
++
++// XDialSetEffectiveMTU updates the active tunnel MTU and notifies all active
++// watchers outside the internal lock when the value actually changes.
++func (cSess *ConnSession) XDialSetEffectiveMTU(mtu int) (int, bool) {
++	if cSess == nil || mtu <= 0 {
++		return 0, false
++	}
++	state := cSess.xdialMTU
++	if state == nil {
++		return 0, false
++	}
++	state.mu.Lock()
++	if state.closed {
++		prev := state.effectiveMTU
++		state.mu.Unlock()
++		return prev, false
++	}
++	prev := state.effectiveMTU
++	if prev == mtu {
++		state.mu.Unlock()
++		return prev, false
++	}
++	state.effectiveMTU = mtu
++	callbacks := make([]func(int), len(state.watchers))
++	for i, watcher := range state.watchers {
++		callbacks[i] = watcher.fn
++	}
++	state.mu.Unlock()
++
++	for _, callback := range callbacks {
++		callback(mtu)
++	}
++	return prev, true
++}
++
++// XDialWatchMTU atomically reads the current effective MTU and registers
++// callback for subsequent MTU changes. The returned stop function is
++// idempotent and safe to call concurrently.
++func (cSess *ConnSession) XDialWatchMTU(callback func(int)) (int, func()) {
++	noop := func() {}
++	if cSess == nil {
++		return 0, noop
++	}
++	state := cSess.xdialMTU
++	if state == nil {
++		return cSess.MTU, noop
++	}
++	state.mu.Lock()
++	current := state.effectiveMTU
++	if current <= 0 {
++		current = cSess.MTU
++	}
++	if callback == nil || state.closed {
++		state.mu.Unlock()
++		return current, noop
++	}
++	state.nextID++
++	id := state.nextID
++	state.watchers = append(state.watchers, xdialMTUWatcher{
++		id: id,
++		fn: callback,
++	})
++	state.mu.Unlock()
++
++	var stopOnce sync.Once
++	stop := func() {
++		stopOnce.Do(func() {
++			state.mu.Lock()
++			defer state.mu.Unlock()
++			for i, watcher := range state.watchers {
++				if watcher.id == id {
++					copy(state.watchers[i:], state.watchers[i+1:])
++					state.watchers[len(state.watchers)-1] = xdialMTUWatcher{}
++					state.watchers = state.watchers[:len(state.watchers)-1]
++					break
++				}
++			}
++		})
++	}
++	return current, stop
++}
++
++func (cSess *ConnSession) xdialCloseMTU() {
++	if cSess == nil || cSess.xdialMTU == nil {
++		return
++	}
++	cSess.xdialMTU.mu.Lock()
++	cSess.xdialMTU.closed = true
++	cSess.xdialMTU.watchers = nil
++	cSess.xdialMTU.mu.Unlock()
++}
+diff --git a/session/xdial_mtu_test.go b/session/xdial_mtu_test.go
+new file mode 100644
+index 0000000..e361399
+--- /dev/null
++++ b/session/xdial_mtu_test.go
+@@ -0,0 +1,111 @@
++package session
++
++import (
++	"net/http"
++	"sync"
++	"testing"
++)
++
++func TestXDialMTUHeadersAndWatchSync(t *testing.T) {
++	header := http.Header{}
++	header.Set("X-CSTP-MTU", "1399")
++	header.Set("X-CSTP-Base-MTU", "1420")
++	header.Set("X-DTLS-MTU", "1350")
++	cSess := (&Session{}).NewConnSession(&header)
++
++	if got := cSess.XDialCSTPMTU(); got != 1399 {
++		t.Fatalf("XDialCSTPMTU = %d, want 1399", got)
++	}
++	if got := cSess.XDialBaseMTU(); got != 1420 {
++		t.Fatalf("XDialBaseMTU = %d, want 1420", got)
++	}
++	if got := cSess.XDialServerDTLSMTU(); got != 1350 {
++		t.Fatalf("XDialServerDTLSMTU = %d, want 1350", got)
++	}
++	if got := cSess.XDialEffectiveMTU(); got != 1399 {
++		t.Fatalf("initial XDialEffectiveMTU = %d, want 1399", got)
++	}
++
++	var updates []int
++	current, stop := cSess.XDialWatchMTU(func(mtu int) {
++		updates = append(updates, mtu)
++	})
++	if current != 1399 {
++		t.Fatalf("watch initial MTU = %d, want 1399", current)
++	}
++
++	// Duplicate or invalid values must not fire notifications.
++	if _, changed := cSess.XDialSetEffectiveMTU(1399); changed {
++		t.Fatal("duplicate MTU reported changed")
++	}
++	if _, changed := cSess.XDialSetEffectiveMTU(0); changed {
++		t.Fatal("zero MTU reported changed")
++	}
++	if _, changed := cSess.XDialSetEffectiveMTU(-10); changed {
++		t.Fatal("negative MTU reported changed")
++	}
++
++	prev, changed := cSess.XDialSetEffectiveMTU(1214)
++	if !changed || prev != 1399 {
++		t.Fatalf("first update = (%d, %t), want (1399, true)", prev, changed)
++	}
++	if got := cSess.XDialEffectiveMTU(); got != 1214 {
++		t.Fatalf("XDialEffectiveMTU = %d, want 1214", got)
++	}
++	// Original cSess.MTU remains immutable to avoid data races with initial readers.
++	if cSess.MTU != 1399 {
++		t.Fatalf("cSess.MTU mutated to %d, want 1399", cSess.MTU)
++	}
++
++	// Stop unregisters watcher idempotently.
++	stop()
++	stop()
++	if _, changed := cSess.XDialSetEffectiveMTU(1399); !changed {
++		t.Fatal("restore update did not report changed")
++	}
++
++	if len(updates) != 1 || updates[0] != 1214 {
++		t.Fatalf("watcher updates = %v, want [1214]", updates)
++	}
++}
++
++func TestXDialMTUWatcherHandlesConcurrentUpdatesAndClose(t *testing.T) {
++	header := http.Header{}
++	header.Set("X-CSTP-MTU", "1399")
++	cSess := (&Session{}).NewConnSession(&header)
++
++	var mu sync.Mutex
++	seen := 0
++	_, stop := cSess.XDialWatchMTU(func(mtu int) {
++		mu.Lock()
++		seen++
++		mu.Unlock()
++		// Re-entering read APIs inside callback must not deadlock.
++		_ = cSess.XDialEffectiveMTU()
++	})
++
++	var wg sync.WaitGroup
++	for i := 0; i < 4; i++ {
++		wg.Add(1)
++		go func(offset int) {
++			defer wg.Done()
++			for j := 0; j < 20; j++ {
++				cSess.XDialSetEffectiveMTU(1200 + offset*10 + (j % 3))
++			}
++		}(i)
++	}
++	wg.Wait()
++	stop()
++
++	mu.Lock()
++	gotSeen := seen
++	mu.Unlock()
++	if gotSeen == 0 {
++		t.Fatal("expected at least one watcher notification")
++	}
++
++	cSess.Close()
++	if _, changed := cSess.XDialSetEffectiveMTU(1100); changed {
++		t.Fatal("closed session accepted MTU update")
++	}
++}
+diff --git a/vpn/dtls.go b/vpn/dtls.go
+index eaf0fa2..d9adc72 100644
+--- a/vpn/dtls.go
++++ b/vpn/dtls.go
+@@ -3,6 +3,7 @@ package vpn
+ import (
+ 	"context"
+ 	"encoding/hex"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"net"
+@@ -19,10 +20,12 @@ import (
+ // 新建 dtls.Conn
+ func dtlsChannel(cSess *session.ConnSession) {
+ 	var (
+-		conn  *dtls.Conn
+-		dSess *session.DtlsSession
+-		err   error
+-		dead  = time.Duration(cSess.DTLSDpdTime+5) * time.Second
++		conn        *dtls.Conn
++		packet      net.PacketConn
++		dSess       *session.DtlsSession
++		err         error
++		dead        = time.Duration(cSess.DTLSDpdTime+5) * time.Second
++		restoreCSTP bool
+ 	)
+ 	defer func() {
+ 		base.Info("dtls channel exit")
+@@ -32,6 +35,13 @@ func dtlsChannel(cSess *session.ConnSession) {
+ 		if dSess != nil {
+ 			dSess.Close()
+ 		}
++		if restoreCSTP && !isSessionClosed(cSess) {
++			if cstpMTU := cSess.XDialCSTPMTU(); cstpMTU > 0 {
++				if prev, changed := cSess.XDialSetEffectiveMTU(cstpMTU); changed {
++					logDTLSMTUAdjustment("fallback-to-tls", prev, cstpMTU, "")
++				}
++			}
++		}
+ 	}()
+ 
+ 	port, _ := strconv.Atoi(cSess.DTLSPort)
+@@ -64,7 +74,7 @@ func dtlsChannel(cSess *session.ConnSession) {
+ 		// PSKIdentityHint: id,
+ 	}
+ 
+-	conn, err = dialDTLS("udp4", addr, config, cSess.SocketControl)
++	conn, packet, err = dialDTLSWithPacketConn("udp4", addr, config, cSess.SocketControl)
+ 	// https://github.com/pion/dtls/pull/649
+ 	if err != nil {
+ 		base.Error(err)
+@@ -79,19 +89,55 @@ func dtlsChannel(cSess *session.ConnSession) {
+ 		return
+ 	}
+ 
+-	cSess.DtlsConnected.Store(true)
+-	cSess.XDialRecordTransportReady("dtls")
+-	dSess = cSess.DSess
+-	close(cSess.DtlsSetupChan) // 成功建立 DTLS 隧道
+-
+-	// rewrite cSess.DTLSCipherSuite
++	// rewrite cSess.DTLSCipherSuite before computing DTLS overhead and publishing readiness
++	negotiatedCipher := cSess.DTLSCipherSuite
+ 	state, success := conn.ConnectionState()
+ 	if success {
+-		cSess.DTLSCipherSuite = dtls.CipherSuiteName(state.CipherSuiteID)
++		negotiatedCipher = dtls.CipherSuiteName(state.CipherSuiteID)
++		cSess.DTLSCipherSuite = negotiatedCipher
+ 	} else {
+ 		cSess.DTLSCipherSuite = ""
+ 	}
+ 
++	isIPv6 := addr.IP != nil && addr.IP.To4() == nil
++	initialDTLSMTU := effectiveInitialDTLSMTU(
++		cSess.XDialCSTPMTU(),
++		cSess.XDialServerDTLSMTU(),
++		cSess.XDialBaseMTU(),
++		isIPv6,
++		negotiatedCipher,
++	)
++	if initialDTLSMTU > 0 {
++		restoreCSTP = true
++		if prev, changed := cSess.XDialSetEffectiveMTU(initialDTLSMTU); changed {
++			logDTLSMTUAdjustment("dtls-overhead", prev, initialDTLSMTU, negotiatedCipher)
++		}
++	}
++
++	probedMTU, probed, probeErr := runDTLSPathMTUProbe(conn, packet, cSess, isIPv6, initialDTLSMTU)
++	if probeErr != nil {
++		if !errors.Is(probeErr, errDTLSProbeDisconnected) && !errors.Is(probeErr, errDTLSProbeClosed) {
++			cSess.XDialRecordReadFailure("dtls", probeErr)
++		}
++		base.Error("dtls path MTU probe error:", probeErr)
++		close(cSess.DtlsSetupChan)
++		return
++	}
++	if probed && probedMTU > 0 && probedMTU < initialDTLSMTU {
++		if prev, changed := cSess.XDialSetEffectiveMTU(probedMTU); changed {
++			logDTLSMTUAdjustment("dtls-pmtu-probe", prev, probedMTU, negotiatedCipher)
++		}
++	}
++	if isSessionClosed(cSess) {
++		close(cSess.DtlsSetupChan)
++		return
++	}
++
++	cSess.DtlsConnected.Store(true)
++	cSess.XDialRecordTransportReady("dtls")
++	dSess = cSess.DSess
++	close(cSess.DtlsSetupChan) // 成功建立 DTLS 隧道
++
+ 	base.Info("dtls channel negotiation succeeded")
+ 
+ 	go payloadOutDTLSToServer(conn, dSess, cSess)
+@@ -243,15 +289,20 @@ func (store *SessionStore) Del([]byte) error {
+ // dialDTLS controls the UDP fd before its first packet. DTLS requires an
+ // unconnected PacketConn; net.DialUDP cannot implement WriteTo semantics.
+ func dialDTLS(network string, addr *net.UDPAddr, config *dtls.Config, control func(string, string, syscall.RawConn) error) (*dtls.Conn, error) {
++	conn, _, err := dialDTLSWithPacketConn(network, addr, config, control)
++	return conn, err
++}
++
++func dialDTLSWithPacketConn(network string, addr *net.UDPAddr, config *dtls.Config, control func(string, string, syscall.RawConn) error) (*dtls.Conn, net.PacketConn, error) {
+ 	listener := net.ListenConfig{Control: control}
+ 	packet, err := listener.ListenPacket(context.Background(), network, ":0")
+ 	if err != nil {
+-		return nil, err
++		return nil, nil, err
+ 	}
+ 	conn, err := dtls.Client(packet, addr, config)
+ 	if err != nil {
+ 		_ = packet.Close()
+-		return nil, err
++		return nil, nil, err
+ 	}
+-	return conn, nil
++	return conn, packet, nil
+ }
+diff --git a/vpn/tunnel.go b/vpn/tunnel.go
+index e6b3381..d17bb7b 100644
+--- a/vpn/tunnel.go
++++ b/vpn/tunnel.go
+@@ -25,7 +25,7 @@ func init() {
+ 	reqHeaders["X-CSTP-VPNAddress-Type"] = "IPv4"
+ 	// Payload + 8 + 加密扩展位 + TCP或UDP头 + IP头 最好小于 1500，这里参考 AnyConnect 设置
+ 	reqHeaders["X-CSTP-MTU"] = "1399"
+-	reqHeaders["X-CSTP-Base-MTU"] = "1399"
++	reqHeaders["X-CSTP-Base-MTU"] = "1500"
+ 	// if base.Cfg.OS == "android" || base.Cfg.OS == "ios" {
+ 	//    reqHeaders["X-CSTP-License"] = "mobile"
+ 	// }
+diff --git a/vpn/xdial_mtu.go b/vpn/xdial_mtu.go
+new file mode 100644
+index 0000000..c95de15
+--- /dev/null
++++ b/vpn/xdial_mtu.go
+@@ -0,0 +1,512 @@
++package vpn
++
++import (
++	"encoding/binary"
++	"errors"
++	"net"
++	"strings"
++	"time"
++
++	"sslcon/base"
++	"sslcon/session"
++)
++
++const (
++	defaultOuterBaseMTU       = 1500
++	defaultMinTunnelMTU       = 576
++	absoluteMinIPv4TunnelMTU  = 68
++	maxTunnelPayloadMTU       = BufferSize - 1
++	ipv4HeaderBytes           = 20
++	ipv6HeaderBytes           = 40
++	udpHeaderBytes            = 8
++	dtlsRecordHeaderBytes     = 13
++	openConnectDTLSHeaderSize = 1
++
++	dtlsProbeMagic          = "XDMT"
++	dtlsProbeHeaderSize     = 8 // 4-byte magic + 2-byte seq + 2-byte probed payload len
++	defaultProbeAttemptWait = 350 * time.Millisecond
++	defaultProbeRetries     = 1
++	defaultProbeTotalWait   = 3500 * time.Millisecond
++	defaultProbeStepWidth   = 8
++	defaultProbeMaxSteps    = 10
++)
++
++var (
++	errDTLSProbeDisconnected = errors.New("dtls peer disconnected during MTU probe")
++	errDTLSProbeClosed       = errors.New("session closed during DTLS MTU probe")
++)
++
++type dtlsCipherOverhead struct {
++	explicitIV int
++	tagOrMAC   int
++	blockSize  int
++}
++
++// dtlsCipherSuiteOverhead returns the per-record cryptographic overhead of a
++// DTLS 1.2 cipher suite. Both IANA (pion/dtls) and OpenSSL/OpenConnect names
++// are accepted. Unknown suites fall back to a conservative AES-CBC-SHA256 bound.
++func dtlsCipherSuiteOverhead(cipherSuite string) dtlsCipherOverhead {
++	name := strings.ToUpper(strings.TrimSpace(cipherSuite))
++	switch {
++	case strings.Contains(name, "GCM"):
++		// RFC 5288: 8-byte explicit nonce + 16-byte authentication tag.
++		return dtlsCipherOverhead{explicitIV: 8, tagOrMAC: 16, blockSize: 1}
++	case strings.Contains(name, "CCM_8") || strings.Contains(name, "CCM8"):
++		// RFC 6655: 8-byte explicit nonce + 8-byte authentication tag.
++		return dtlsCipherOverhead{explicitIV: 8, tagOrMAC: 8, blockSize: 1}
++	case strings.Contains(name, "CCM"):
++		// RFC 6655: 8-byte explicit nonce + 16-byte authentication tag.
++		return dtlsCipherOverhead{explicitIV: 8, tagOrMAC: 16, blockSize: 1}
++	case strings.Contains(name, "CHACHA20") || strings.Contains(name, "POLY1305"):
++		// RFC 7905: implicit nonce (0 explicit bytes) + 16-byte Poly1305 tag.
++		return dtlsCipherOverhead{explicitIV: 0, tagOrMAC: 16, blockSize: 1}
++	case strings.Contains(name, "CBC") ||
++		(strings.Contains(name, "SHA") && (strings.Contains(name, "AES") || strings.Contains(name, "DES"))):
++		macLen := 20 // HMAC-SHA1
++		switch {
++		case strings.Contains(name, "SHA384"):
++			macLen = 48
++		case strings.Contains(name, "SHA256"):
++			macLen = 32
++		}
++		blockSize := 16
++		explicitIV := 16
++		if strings.Contains(name, "3DES") || strings.Contains(name, "DES_EDE") {
++			blockSize = 8
++			explicitIV = 8
++		}
++		return dtlsCipherOverhead{explicitIV: explicitIV, tagOrMAC: macLen, blockSize: blockSize}
++	default:
++		// Conservative fallback equivalent to AES-CBC-SHA256.
++		return dtlsCipherOverhead{explicitIV: 16, tagOrMAC: 32, blockSize: 16}
++	}
++}
++
++// calculateDTLSDataMTU returns the largest inner IP packet size (in bytes)
++// that fits inside a single outer datagram of outerMTU bytes when carried over
++// OpenConnect DTLS 1.2 with the given cipher suite.
++func calculateDTLSDataMTU(outerMTU int, isIPv6 bool, cipherSuite string) int {
++	ipHeader := ipv4HeaderBytes
++	if isIPv6 {
++		ipHeader = ipv6HeaderBytes
++	}
++	recordPayloadAvail := outerMTU - ipHeader - udpHeaderBytes - dtlsRecordHeaderBytes
++	if recordPayloadAvail <= 0 {
++		return 0
++	}
++
++	ov := dtlsCipherSuiteOverhead(cipherSuite)
++	var plaintextAvail int
++	if ov.blockSize <= 1 {
++		plaintextAvail = recordPayloadAvail - ov.explicitIV - ov.tagOrMAC
++	} else {
++		cipherAvail := recordPayloadAvail - ov.explicitIV
++		if cipherAvail < ov.blockSize {
++			return 0
++		}
++		aligned := (cipherAvail / ov.blockSize) * ov.blockSize
++		// TLS/DTLS CBC always appends at least 1 byte for padding_length.
++		plaintextAvail = aligned - ov.tagOrMAC - 1
++	}
++
++	dataMTU := plaintextAvail - openConnectDTLSHeaderSize
++	if dataMTU < 0 {
++		return 0
++	}
++	return dataMTU
++}
++
++// effectiveInitialDTLSMTU computes the initial DTLS payload MTU bound from
++// negotiated CONNECT headers, the outer base MTU, and the selected DTLS cipher
++// suite encapsulation overhead.
++func effectiveInitialDTLSMTU(
++	cstpMTU int,
++	serverDTLSMTU int,
++	baseMTU int,
++	isIPv6 bool,
++	cipherSuite string,
++) int {
++	outerBase := baseMTU
++	if outerBase <= 0 {
++		outerBase = defaultOuterBaseMTU
++	}
++
++	ceiling := maxTunnelPayloadMTU
++	if cstpMTU > 0 && cstpMTU < ceiling {
++		ceiling = cstpMTU
++	}
++	if serverDTLSMTU > 0 && serverDTLSMTU < ceiling {
++		ceiling = serverDTLSMTU
++	}
++	if fromBase := calculateDTLSDataMTU(outerBase, isIPv6, cipherSuite); fromBase > 0 && fromBase < ceiling {
++		ceiling = fromBase
++	}
++
++	if ceiling < defaultMinTunnelMTU {
++		// Respect explicit small server MTUs down to the IPv4 minimum (68),
++		// otherwise clamp to the safe tunnel floor.
++		explicitSmall := (cstpMTU > 0 && cstpMTU < defaultMinTunnelMTU) ||
++			(serverDTLSMTU > 0 && serverDTLSMTU < defaultMinTunnelMTU)
++		if explicitSmall {
++			if ceiling < absoluteMinIPv4TunnelMTU {
++				return absoluteMinIPv4TunnelMTU
++			}
++			return ceiling
++		}
++		return defaultMinTunnelMTU
++	}
++	return ceiling
++}
++
++type dtlsProbeConn interface {
++	Read([]byte) (int, error)
++	Write([]byte) (int, error)
++	SetReadDeadline(time.Time) error
++	SetWriteDeadline(time.Time) error
++}
++
++type dtlsMTUProbeConfig struct {
++	UpperMTU       int
++	MinMTU         int
++	StepTolerance  int
++	AttemptTimeout time.Duration
++	Retries        int
++	TotalTimeout   time.Duration
++	MaxSteps       int
++}
++
++func defaultDTLSProbeConfig(upperMTU int) dtlsMTUProbeConfig {
++	return dtlsMTUProbeConfig{
++		UpperMTU:       upperMTU,
++		MinMTU:         defaultMinTunnelMTU,
++		StepTolerance:  defaultProbeStepWidth,
++		AttemptTimeout: defaultProbeAttemptWait,
++		Retries:        defaultProbeRetries,
++		TotalTimeout:   defaultProbeTotalWait,
++		MaxSteps:       defaultProbeMaxSteps,
++	}
++}
++
++func (c dtlsMTUProbeConfig) normalized() dtlsMTUProbeConfig {
++	if c.UpperMTU > maxTunnelPayloadMTU {
++		c.UpperMTU = maxTunnelPayloadMTU
++	}
++	if c.MinMTU <= 0 {
++		c.MinMTU = defaultMinTunnelMTU
++	}
++	if c.StepTolerance < 0 {
++		c.StepTolerance = 0
++	}
++	if c.AttemptTimeout <= 0 {
++		c.AttemptTimeout = defaultProbeAttemptWait
++	}
++	if c.Retries < 0 {
++		c.Retries = 0
++	}
++	if c.TotalTimeout <= 0 {
++		c.TotalTimeout = defaultProbeTotalWait
++	}
++	if c.MaxSteps <= 0 {
++		c.MaxSteps = defaultProbeMaxSteps
++	}
++	return c
++}
++
++type dtlsSingleProbeOutcome int
++
++const (
++	dtlsProbeOutcomeOK dtlsSingleProbeOutcome = iota
++	dtlsProbeOutcomeTooLarge
++	dtlsProbeOutcomeTimeout
++	dtlsProbeOutcomeBudgetExhausted
++)
++
++func buildDTLSProbePacket(buf []byte, payloadSize int, seq uint16) []byte {
++	pkt := buf[:1+payloadSize]
++	pkt[0] = 0x03 // OpenConnect DTLS DPD-REQ
++	if payloadSize >= dtlsProbeHeaderSize {
++		copy(pkt[1:5], dtlsProbeMagic)
++		binary.BigEndian.PutUint16(pkt[5:7], seq)
++		binary.BigEndian.PutUint16(pkt[7:9], uint16(payloadSize))
++		for i := 1 + dtlsProbeHeaderSize; i < len(pkt); i++ {
++			pkt[i] = 0x55
++		}
++	} else {
++		for i := 1; i < len(pkt); i++ {
++			pkt[i] = 0x55
++		}
++	}
++	return pkt
++}
++
++func matchesDTLSProbeResponse(packet []byte, expectedSize int, expectedSeq uint16) bool {
++	if len(packet) < 1 || packet[0] != 0x04 {
++		return false
++	}
++	payload := packet[1:]
++	if len(payload) == 0 {
++		// Some gateways strip DPD payload and reply with a bare 1-byte DPD-RESP.
++		return true
++	}
++	if len(payload) != expectedSize {
++		return false
++	}
++	if len(payload) >= dtlsProbeHeaderSize && string(payload[0:4]) == dtlsProbeMagic {
++		gotSeq := binary.BigEndian.Uint16(payload[4:6])
++		gotLen := binary.BigEndian.Uint16(payload[6:8])
++		return gotSeq == expectedSeq && int(gotLen) == expectedSize
++	}
++	// Peer echoed a payload of the exact probed length with modified bytes.
++	return true
++}
++
++func isTimeoutError(err error) bool {
++	if err == nil {
++		return false
++	}
++	var netErr net.Error
++	return errors.As(err, &netErr) && netErr.Timeout()
++}
++
++func isSessionClosed(cSess *session.ConnSession) bool {
++	if cSess == nil || cSess.CloseChan == nil {
++		return false
++	}
++	select {
++	case <-cSess.CloseChan:
++		return true
++	default:
++		return false
++	}
++}
++
++func probeSingleDTLSLength(
++	conn dtlsProbeConn,
++	cSess *session.ConnSession,
++	sendBuf []byte,
++	readBuf []byte,
++	payloadSize int,
++	seq uint16,
++	cfg dtlsMTUProbeConfig,
++	totalDeadline time.Time,
++) (dtlsSingleProbeOutcome, error) {
++	probePacket := buildDTLSProbePacket(sendBuf, payloadSize, seq)
++	attempts := 1 + cfg.Retries
++
++	for attempt := 0; attempt < attempts; attempt++ {
++		if isSessionClosed(cSess) {
++			return dtlsProbeOutcomeBudgetExhausted, errDTLSProbeClosed
++		}
++		now := time.Now()
++		if !now.Before(totalDeadline) {
++			return dtlsProbeOutcomeBudgetExhausted, nil
++		}
++		attemptDeadline := now.Add(cfg.AttemptTimeout)
++		if attemptDeadline.After(totalDeadline) {
++			attemptDeadline = totalDeadline
++		}
++
++		_ = conn.SetWriteDeadline(attemptDeadline)
++		if _, err := conn.Write(probePacket); err != nil {
++			if isSessionClosed(cSess) {
++				return dtlsProbeOutcomeBudgetExhausted, errDTLSProbeClosed
++			}
++			if isMessageTooLongError(err) {
++				return dtlsProbeOutcomeTooLarge, nil
++			}
++			if isTimeoutError(err) {
++				continue
++			}
++			return dtlsProbeOutcomeTimeout, err
++		}
++
++		for {
++			if isSessionClosed(cSess) {
++				return dtlsProbeOutcomeBudgetExhausted, errDTLSProbeClosed
++			}
++			if !time.Now().Before(attemptDeadline) {
++				break
++			}
++			_ = conn.SetReadDeadline(attemptDeadline)
++			n, err := conn.Read(readBuf)
++			if err != nil {
++				if isSessionClosed(cSess) {
++					return dtlsProbeOutcomeBudgetExhausted, errDTLSProbeClosed
++				}
++				if isTimeoutError(err) {
++					break
++				}
++				return dtlsProbeOutcomeTimeout, err
++			}
++			if n < 1 {
++				continue
++			}
++
++			frameType := readBuf[0]
++			if cSess != nil {
++				cSess.XDialRecordFrame("dtls", frameType)
++			}
++
++			switch frameType {
++			case 0x04: // DPD-RESP
++				if matchesDTLSProbeResponse(readBuf[:n], payloadSize, seq) {
++					return dtlsProbeOutcomeOK, nil
++				}
++			case 0x00: // DATA received during probe: forward without dropping
++				if cSess != nil && cSess.PayloadIn != nil && n > 1 {
++					pl := getPayloadBuffer()
++					dataLen := n - 1
++					if dataLen > cap(pl.Data) {
++						putPayloadBuffer(pl)
++						continue
++					}
++					pl.Data = pl.Data[:dataLen]
++					copy(pl.Data, readBuf[1:n])
++					if cSess.CloseChan != nil {
++						select {
++						case cSess.PayloadIn <- pl:
++						case <-cSess.CloseChan:
++							putPayloadBuffer(pl)
++							return dtlsProbeOutcomeBudgetExhausted, errDTLSProbeClosed
++						}
++					} else {
++						select {
++						case cSess.PayloadIn <- pl:
++						default:
++							putPayloadBuffer(pl)
++						}
++					}
++				}
++			case 0x03: // Peer DPD-REQ during probe: reply promptly
++				reply := make([]byte, n)
++				copy(reply, readBuf[:n])
++				reply[0] = 0x04
++				_ = conn.SetWriteDeadline(attemptDeadline)
++				_, _ = conn.Write(reply)
++			case 0x05: // DISCONNECT
++				if cSess != nil {
++					cSess.XDialRecordPeerClose("dtls", "dtls-peer-disconnect", nil)
++				}
++				return dtlsProbeOutcomeTimeout, errDTLSProbeDisconnected
++			case 0x07: // KEEPALIVE
++			}
++		}
++	}
++
++	if !time.Now().Before(totalDeadline) {
++		return dtlsProbeOutcomeBudgetExhausted, nil
++	}
++	return dtlsProbeOutcomeTimeout, nil
++}
++
++// probeDTLSPathMTU performs a lightweight OpenConnect-style variable-length
++// DPD path MTU probe over conn. It returns (mtu, probed, err):
++//   - probed == true: mtu is the highest confirmed tunnel payload MTU in
++//     [MinMTU, UpperMTU].
++//   - probed == false: the peer did not answer padded DPD probes or budget was
++//     exhausted before confirming MinMTU, so mtu falls back to UpperMTU.
++func probeDTLSPathMTU(
++	conn dtlsProbeConn,
++	cSess *session.ConnSession,
++	cfg dtlsMTUProbeConfig,
++) (int, bool, error) {
++	cfg = cfg.normalized()
++	if cfg.UpperMTU <= 0 {
++		return 0, false, nil
++	}
++	if cfg.UpperMTU <= cfg.MinMTU {
++		return cfg.UpperMTU, true, nil
++	}
++
++	sendBuf := make([]byte, 1+cfg.UpperMTU)
++	readBuf := make([]byte, BufferSize)
++	totalDeadline := time.Now().Add(cfg.TotalTimeout)
++	var seq uint16 = 1
++
++	// Fast path: test the upper bound first (1 RTT on normal 1500-byte paths).
++	outcome, err := probeSingleDTLSLength(conn, cSess, sendBuf, readBuf, cfg.UpperMTU, seq, cfg, totalDeadline)
++	if err != nil {
++		return cfg.UpperMTU, false, err
++	}
++	if outcome == dtlsProbeOutcomeOK {
++		return cfg.UpperMTU, true, nil
++	}
++	if outcome == dtlsProbeOutcomeBudgetExhausted {
++		return cfg.UpperMTU, false, nil
++	}
++
++	// Upper bound failed. Verify the peer responds to padded DPD at MinMTU
++	// before lowering MTU so non-echoing gateways never collapse to MinMTU.
++	seq++
++	outcome, err = probeSingleDTLSLength(conn, cSess, sendBuf, readBuf, cfg.MinMTU, seq, cfg, totalDeadline)
++	if err != nil {
++		return cfg.UpperMTU, false, err
++	}
++	if outcome != dtlsProbeOutcomeOK {
++		return cfg.UpperMTU, false, nil
++	}
++
++	lo := cfg.MinMTU
++	hi := cfg.UpperMTU - 1
++
++	for step := 0; step < cfg.MaxSteps && hi-lo > cfg.StepTolerance; step++ {
++		if !time.Now().Before(totalDeadline) {
++			break
++		}
++		mid := lo + (hi-lo+1)/2
++		seq++
++		outcome, err = probeSingleDTLSLength(conn, cSess, sendBuf, readBuf, mid, seq, cfg, totalDeadline)
++		if err != nil {
++			return lo, false, err
++		}
++		switch outcome {
++		case dtlsProbeOutcomeOK:
++			lo = mid
++		case dtlsProbeOutcomeTooLarge, dtlsProbeOutcomeTimeout:
++			hi = mid - 1
++		case dtlsProbeOutcomeBudgetExhausted:
++			return lo, true, nil
++		}
++	}
++
++	return lo, true, nil
++}
++
++func runDTLSPathMTUProbe(
++	conn dtlsProbeConn,
++	packet net.PacketConn,
++	cSess *session.ConnSession,
++	isIPv6 bool,
++	upperMTU int,
++) (int, bool, error) {
++	if upperMTU <= 0 {
++		return upperMTU, false, nil
++	}
++
++	restoreDF := enableUDPNoFragment(packet, isIPv6)
++	defer restoreDF()
++
++	probeDone := make(chan struct{})
++	if cSess != nil && cSess.CloseChan != nil {
++		go func() {
++			select {
++			case <-cSess.CloseChan:
++				now := time.Now()
++				_ = conn.SetReadDeadline(now)
++				_ = conn.SetWriteDeadline(now)
++			case <-probeDone:
++			}
++		}()
++	}
++	defer func() {
++		close(probeDone)
++		_ = conn.SetReadDeadline(time.Time{})
++		_ = conn.SetWriteDeadline(time.Time{})
++	}()
++
++	return probeDTLSPathMTU(conn, cSess, defaultDTLSProbeConfig(upperMTU))
++}
++
++func logDTLSMTUAdjustment(reason string, prevMTU, newMTU int, cipherSuite string) {
++	base.Info("dtls MTU updated:", reason, "prev=", prevMTU, "new=", newMTU, "cipher=", cipherSuite)
++}
+diff --git a/vpn/xdial_mtu_df_darwin.go b/vpn/xdial_mtu_df_darwin.go
+new file mode 100644
+index 0000000..ba37893
+--- /dev/null
++++ b/vpn/xdial_mtu_df_darwin.go
+@@ -0,0 +1,61 @@
++//go:build darwin
++
++package vpn
++
++import (
++	"errors"
++	"net"
++	"syscall"
++)
++
++const (
++	xdialIPDontFrag   = 28 // IP_DONTFRAG on Darwin
++	xdialIPv6DontFrag = 62 // IPV6_DONTFRAG on Darwin
++)
++
++func enableUDPNoFragment(packet net.PacketConn, isIPv6 bool) func() {
++	noop := func() {}
++	sc, ok := packet.(syscall.Conn)
++	if !ok {
++		return noop
++	}
++	raw, err := sc.SyscallConn()
++	if err != nil {
++		return noop
++	}
++
++	level := syscall.IPPROTO_IP
++	opt := xdialIPDontFrag
++	if isIPv6 {
++		level = syscall.IPPROTO_IPV6
++		opt = xdialIPv6DontFrag
++	}
++
++	var prev int
++	var prevValid bool
++	var setErr error
++	ctrlErr := raw.Control(func(fd uintptr) {
++		if existing, err := syscall.GetsockoptInt(int(fd), level, opt); err == nil {
++			prev = existing
++			prevValid = true
++		}
++		setErr = syscall.SetsockoptInt(int(fd), level, opt, 1)
++	})
++	if ctrlErr != nil || setErr != nil {
++		return noop
++	}
++
++	return func() {
++		restoreVal := 0
++		if prevValid {
++			restoreVal = prev
++		}
++		_ = raw.Control(func(fd uintptr) {
++			_ = syscall.SetsockoptInt(int(fd), level, opt, restoreVal)
++		})
++	}
++}
++
++func isMessageTooLongError(err error) bool {
++	return errors.Is(err, syscall.EMSGSIZE)
++}
+diff --git a/vpn/xdial_mtu_df_linux.go b/vpn/xdial_mtu_df_linux.go
+new file mode 100644
+index 0000000..227051c
+--- /dev/null
++++ b/vpn/xdial_mtu_df_linux.go
+@@ -0,0 +1,65 @@
++//go:build linux
++
++package vpn
++
++import (
++	"errors"
++	"net"
++	"syscall"
++)
++
++const (
++	xdialIPv6MTUDiscover = 23 // IPV6_MTU_DISCOVER on Linux
++	xdialIPv6PMTUDiscDo  = 2  // IPV6_PMTUDISC_DO on Linux
++)
++
++func enableUDPNoFragment(packet net.PacketConn, isIPv6 bool) func() {
++	noop := func() {}
++	sc, ok := packet.(syscall.Conn)
++	if !ok {
++		return noop
++	}
++	raw, err := sc.SyscallConn()
++	if err != nil {
++		return noop
++	}
++
++	level := syscall.IPPROTO_IP
++	opt := syscall.IP_MTU_DISCOVER
++	enableVal := syscall.IP_PMTUDISC_DO
++	fallbackRestoreVal := syscall.IP_PMTUDISC_WANT
++	if isIPv6 {
++		level = syscall.IPPROTO_IPV6
++		opt = xdialIPv6MTUDiscover
++		enableVal = xdialIPv6PMTUDiscDo
++		fallbackRestoreVal = 1 // IPV6_PMTUDISC_WANT
++	}
++
++	var prev int
++	var prevValid bool
++	var setErr error
++	ctrlErr := raw.Control(func(fd uintptr) {
++		if existing, err := syscall.GetsockoptInt(int(fd), level, opt); err == nil {
++			prev = existing
++			prevValid = true
++		}
++		setErr = syscall.SetsockoptInt(int(fd), level, opt, enableVal)
++	})
++	if ctrlErr != nil || setErr != nil {
++		return noop
++	}
++
++	return func() {
++		restoreVal := fallbackRestoreVal
++		if prevValid {
++			restoreVal = prev
++		}
++		_ = raw.Control(func(fd uintptr) {
++			_ = syscall.SetsockoptInt(int(fd), level, opt, restoreVal)
++		})
++	}
++}
++
++func isMessageTooLongError(err error) bool {
++	return errors.Is(err, syscall.EMSGSIZE)
++}
+diff --git a/vpn/xdial_mtu_df_other.go b/vpn/xdial_mtu_df_other.go
+new file mode 100644
+index 0000000..96506db
+--- /dev/null
++++ b/vpn/xdial_mtu_df_other.go
+@@ -0,0 +1,28 @@
++//go:build !darwin && !linux
++
++package vpn
++
++import (
++	"errors"
++	"net"
++	"strings"
++	"syscall"
++)
++
++const wsaEMSGSIZE = syscall.Errno(10040)
++
++func enableUDPNoFragment(_ net.PacketConn, _ bool) func() {
++	return func() {}
++}
++
++func isMessageTooLongError(err error) bool {
++	if err == nil {
++		return false
++	}
++	if errors.Is(err, wsaEMSGSIZE) {
++		return true
++	}
++	msg := strings.ToLower(err.Error())
++	return strings.Contains(msg, "message too long") ||
++		strings.Contains(msg, "emsgsize")
++}
+diff --git a/vpn/xdial_mtu_test.go b/vpn/xdial_mtu_test.go
+new file mode 100644
+index 0000000..fa5df7e
+--- /dev/null
++++ b/vpn/xdial_mtu_test.go
+@@ -0,0 +1,545 @@
++package vpn
++
++import (
++	"bytes"
++	"encoding/binary"
++	"errors"
++	"io"
++	"net"
++	"net/http"
++	"sync"
++	"syscall"
++	"testing"
++	"time"
++
++	"sslcon/proto"
++	"sslcon/session"
++)
++
++func TestCalculateDTLSDataMTUByCipherSuiteAndIPVersion(t *testing.T) {
++	tests := []struct {
++		name        string
++		outerMTU    int
++		isIPv6      bool
++		cipherSuite string
++		want        int
++	}{
++		{
++			name:        "ipv4-aes-128-gcm-iana-1500",
++			outerMTU:    1500,
++			isIPv6:      false,
++			cipherSuite: "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
++			// 1500 - 20(IPv4) - 8(UDP) - 13(DTLS) - 8(IV) - 16(tag) - 1(OC) = 1434
++			want: 1434,
++		},
++		{
++			name:        "ipv4-aes-256-gcm-openssl-1280",
++			outerMTU:    1280,
++			isIPv6:      false,
++			cipherSuite: "ECDHE-RSA-AES256-GCM-SHA384",
++			// 1280 - 66 = 1214
++			want: 1214,
++		},
++		{
++			name:        "ipv6-aes-128-gcm-1280",
++			outerMTU:    1280,
++			isIPv6:      true,
++			cipherSuite: "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
++			// 1280 - 40(IPv6) - 8(UDP) - 13(DTLS) - 24(GCM) - 1(OC) = 1194
++			want: 1194,
++		},
++		{
++			name:        "ipv4-chacha20-poly1305-1500",
++			outerMTU:    1500,
++			isIPv6:      false,
++			cipherSuite: "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
++			// 1500 - 20 - 8 - 13 - 0(IV) - 16(tag) - 1(OC) = 1442
++			want: 1442,
++		},
++		{
++			name:        "ipv4-aes-128-ccm-8-1500",
++			outerMTU:    1500,
++			isIPv6:      false,
++			cipherSuite: "TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8",
++			// 1500 - 20 - 8 - 13 - 8(IV) - 8(tag) - 1(OC) = 1442
++			want: 1442,
++		},
++		{
++			name:        "ipv4-aes-cbc-sha256-1500-block-aligned",
++			outerMTU:    1500,
++			isIPv6:      false,
++			cipherSuite: "TLS_PSK_WITH_AES_128_CBC_SHA256",
++			// 1500 - 41 = 1459; 1459 - 16(IV) = 1443; floor16 = 1440; 1440 - 32(MAC) - 1(pad) - 1(OC) = 1406
++			want: 1406,
++		},
++		{
++			name:        "ipv4-aes-cbc-sha384-1500-block-aligned",
++			outerMTU:    1500,
++			isIPv6:      false,
++			cipherSuite: "ECDHE-RSA-AES256-CBC-SHA384",
++			// floor16(1443) = 1440; 1440 - 48(MAC) - 1(pad) - 1(OC) = 1390
++			want: 1390,
++		},
++		{
++			name:        "ipv4-aes-cbc-sha1-1500-block-aligned",
++			outerMTU:    1500,
++			isIPv6:      false,
++			cipherSuite: "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA",
++			// floor16(1443) = 1440; 1440 - 20(MAC) - 1(pad) - 1(OC) = 1418
++			want: 1418,
++		},
++		{
++			name:        "unknown-cipher-falls-back-conservatively",
++			outerMTU:    1500,
++			isIPv6:      false,
++			cipherSuite: "",
++			want:        1406,
++		},
++	}
++
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			if got := calculateDTLSDataMTU(tc.outerMTU, tc.isIPv6, tc.cipherSuite); got != tc.want {
++				t.Fatalf("calculateDTLSDataMTU(%d, %t, %q) = %d, want %d",
++					tc.outerMTU, tc.isIPv6, tc.cipherSuite, got, tc.want)
++			}
++		})
++	}
++}
++
++func TestEffectiveInitialDTLSMTUSelectionAndClamping(t *testing.T) {
++	tests := []struct {
++		name          string
++		cstpMTU       int
++		serverDTLSMTU int
++		baseMTU       int
++		isIPv6        bool
++		cipherSuite   string
++		want          int
++	}{
++		{
++			name:        "standard-ethernet-keeps-1399-for-gcm",
++			cstpMTU:     1399,
++			cipherSuite: "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
++			want:        1399,
++		},
++		{
++			name:        "high-cstp-mtu-clamped-by-dtls-overhead",
++			cstpMTU:     1480,
++			cipherSuite: "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
++			want:        1434,
++		},
++		{
++			name:        "cbc-sha384-lowers-below-1399",
++			cstpMTU:     1399,
++			cipherSuite: "ECDHE-RSA-AES256-CBC-SHA384",
++			want:        1390,
++		},
++		{
++			name:        "server-base-mtu-1400-reduces-dtls-mtu",
++			cstpMTU:     1399,
++			baseMTU:     1400,
++			cipherSuite: "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
++			want:        1334,
++		},
++		{
++			name:          "server-dtls-mtu-header-takes-precedence-when-lower",
++			cstpMTU:       1399,
++			serverDTLSMTU: 1320,
++			baseMTU:       1500,
++			cipherSuite:   "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
++			want:          1320,
++		},
++		{
++			name:        "missing-cstp-mtu-uses-base-overhead",
++			cstpMTU:     0,
++			baseMTU:     1280,
++			cipherSuite: "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
++			want:        1214,
++		},
++		{
++			name:        "tiny-base-mtu-clamped-to-safe-floor",
++			cstpMTU:     1399,
++			baseMTU:     500,
++			cipherSuite: "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
++			want:        defaultMinTunnelMTU,
++		},
++		{
++			name:          "explicit-small-server-mtu-respected-above-ipv4-min",
++			cstpMTU:       512,
++			serverDTLSMTU: 0,
++			baseMTU:       1500,
++			cipherSuite:   "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
++			want:          512,
++		},
++	}
++
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			got := effectiveInitialDTLSMTU(tc.cstpMTU, tc.serverDTLSMTU, tc.baseMTU, tc.isIPv6, tc.cipherSuite)
++			if got != tc.want {
++				t.Fatalf("effectiveInitialDTLSMTU = %d, want %d", got, tc.want)
++			}
++		})
++	}
++}
++
++type probeTimeoutErr struct{}
++
++func (probeTimeoutErr) Error() string   { return "i/o timeout" }
++func (probeTimeoutErr) Timeout() bool   { return true }
++func (probeTimeoutErr) Temporary() bool { return true }
++
++type mockDTLSProbeConn struct {
++	mu            sync.Mutex
++	readDeadline  time.Time
++	writeDeadline time.Time
++	incoming      chan []byte
++	readErr       error
++	onWrite       func(p []byte) error
++	writes        [][]byte
++}
++
++func newMockDTLSProbeConn(onWrite func(p []byte) error) *mockDTLSProbeConn {
++	return &mockDTLSProbeConn{
++		incoming: make(chan []byte, 32),
++		onWrite:  onWrite,
++	}
++}
++
++func (m *mockDTLSProbeConn) push(frame []byte) {
++	cp := append([]byte(nil), frame...)
++	m.incoming <- cp
++}
++
++func (m *mockDTLSProbeConn) SetReadDeadline(t time.Time) error {
++	m.mu.Lock()
++	m.readDeadline = t
++	m.mu.Unlock()
++	return nil
++}
++
++func (m *mockDTLSProbeConn) SetWriteDeadline(t time.Time) error {
++	m.mu.Lock()
++	m.writeDeadline = t
++	m.mu.Unlock()
++	return nil
++}
++
++func (m *mockDTLSProbeConn) Write(p []byte) (int, error) {
++	cp := append([]byte(nil), p...)
++	m.mu.Lock()
++	m.writes = append(m.writes, cp)
++	m.mu.Unlock()
++	if m.onWrite != nil {
++		if err := m.onWrite(cp); err != nil {
++			return 0, err
++		}
++	}
++	return len(p), nil
++}
++
++func (m *mockDTLSProbeConn) Read(p []byte) (int, error) {
++	m.mu.Lock()
++	deadline := m.readDeadline
++	readErr := m.readErr
++	m.mu.Unlock()
++	if readErr != nil {
++		return 0, readErr
++	}
++
++	var timer <-chan time.Time
++	if !deadline.IsZero() {
++		wait := time.Until(deadline)
++		if wait <= 0 {
++			return 0, probeTimeoutErr{}
++		}
++		t := time.NewTimer(wait)
++		defer t.Stop()
++		timer = t.C
++	}
++
++	select {
++	case frame := <-m.incoming:
++		return copy(p, frame), nil
++	case <-timer:
++		return 0, probeTimeoutErr{}
++	}
++}
++
++func (m *mockDTLSProbeConn) writeCount() int {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	return len(m.writes)
++}
++
++func fastProbeConfig(upper int) dtlsMTUProbeConfig {
++	return dtlsMTUProbeConfig{
++		UpperMTU:       upper,
++		MinMTU:         576,
++		StepTolerance:  8,
++		AttemptTimeout: 12 * time.Millisecond,
++		Retries:        1,
++		TotalTimeout:   2 * time.Second,
++		MaxSteps:       12,
++	}
++}
++
++func TestProbeDTLSPathMTUFastPathSingleRTT(t *testing.T) {
++	var conn *mockDTLSProbeConn
++	conn = newMockDTLSProbeConn(func(p []byte) error {
++		if p[0] == 0x03 {
++			resp := append([]byte(nil), p...)
++			resp[0] = 0x04
++			conn.push(resp)
++		}
++		return nil
++	})
++
++	mtu, probed, err := probeDTLSPathMTU(conn, nil, fastProbeConfig(1399))
++	if err != nil {
++		t.Fatalf("probeDTLSPathMTU error: %v", err)
++	}
++	if !probed || mtu != 1399 {
++		t.Fatalf("probeDTLSPathMTU = (%d, %t), want (1399, true)", mtu, probed)
++	}
++	if got := conn.writeCount(); got != 1 {
++		t.Fatalf("fast path sent %d probes, want 1", got)
++	}
++}
++
++func TestProbeDTLSPathMTUConvergesOnRestrictedPath(t *testing.T) {
++	const pathLimit = 1214 // 1280 outer path - 66 bytes IPv4+UDP+DTLS+AES-GCM+OC
++
++	var conn *mockDTLSProbeConn
++	conn = newMockDTLSProbeConn(func(p []byte) error {
++		if p[0] == 0x03 && len(p)-1 <= pathLimit {
++			resp := append([]byte(nil), p...)
++			resp[0] = 0x04
++			conn.push(resp)
++		}
++		return nil
++	})
++
++	cfg := fastProbeConfig(1399)
++	mtu, probed, err := probeDTLSPathMTU(conn, nil, cfg)
++	if err != nil {
++		t.Fatalf("probeDTLSPathMTU error: %v", err)
++	}
++	if !probed {
++		t.Fatal("expected probed=true")
++	}
++	if mtu > pathLimit || mtu < pathLimit-cfg.StepTolerance {
++		t.Fatalf("converged MTU = %d, want in [%d, %d]", mtu, pathLimit-cfg.StepTolerance, pathLimit)
++	}
++}
++
++func TestProbeDTLSPathMTUHandlesLocalEMSGSIZEWithoutTimeout(t *testing.T) {
++	const localLimit = 1260
++
++	var conn *mockDTLSProbeConn
++	conn = newMockDTLSProbeConn(func(p []byte) error {
++		if len(p)-1 > localLimit {
++			return &net.OpError{Op: "write", Net: "udp", Err: syscall.EMSGSIZE}
++		}
++		resp := append([]byte(nil), p...)
++		resp[0] = 0x04
++		conn.push(resp)
++		return nil
++	})
++
++	cfg := fastProbeConfig(1399)
++	cfg.AttemptTimeout = 500 * time.Millisecond // EMSGSIZE should short-circuit immediately
++	start := time.Now()
++	mtu, probed, err := probeDTLSPathMTU(conn, nil, cfg)
++	elapsed := time.Since(start)
++	if err != nil {
++		t.Fatalf("probeDTLSPathMTU error: %v", err)
++	}
++	if !probed || mtu > localLimit || mtu < localLimit-cfg.StepTolerance {
++		t.Fatalf("EMSGSIZE converged MTU = (%d, %t), want in [%d, %d]",
++			mtu, probed, localLimit-cfg.StepTolerance, localLimit)
++	}
++	if elapsed > 250*time.Millisecond {
++		t.Fatalf("EMSGSIZE probe took %v, expected immediate short-circuit", elapsed)
++	}
++}
++
++func TestProbeDTLSPathMTUFallsBackWhenPeerIgnoresPaddedDPD(t *testing.T) {
++	conn := newMockDTLSProbeConn(func(_ []byte) error {
++		// Peer silently drops all padded DPD-REQ frames.
++		return nil
++	})
++
++	mtu, probed, err := probeDTLSPathMTU(conn, nil, fastProbeConfig(1399))
++	if err != nil {
++		t.Fatalf("probeDTLSPathMTU error: %v", err)
++	}
++	if probed {
++		t.Fatalf("expected probed=false when peer ignores padded DPD, got mtu=%d", mtu)
++	}
++	if mtu != 1399 {
++		t.Fatalf("fallback MTU = %d, want upper 1399", mtu)
++	}
++}
++
++func TestProbeDTLSPathMTUToleratesTransientSingleDrop(t *testing.T) {
++	var attempts int
++	var conn *mockDTLSProbeConn
++	conn = newMockDTLSProbeConn(func(p []byte) error {
++		attempts++
++		if attempts == 1 {
++			return nil // drop first probe
++		}
++		resp := append([]byte(nil), p...)
++		resp[0] = 0x04
++		conn.push(resp)
++		return nil
++	})
++
++	mtu, probed, err := probeDTLSPathMTU(conn, nil, fastProbeConfig(1399))
++	if err != nil {
++		t.Fatalf("probeDTLSPathMTU error: %v", err)
++	}
++	if !probed || mtu != 1399 {
++		t.Fatalf("retry probe = (%d, %t), want (1399, true)", mtu, probed)
++	}
++}
++
++func TestProbeDTLSPathMTUSupportsBareDPDRespAndIgnoresStaleSeq(t *testing.T) {
++	const limit = 1100
++	var conn *mockDTLSProbeConn
++	conn = newMockDTLSProbeConn(func(p []byte) error {
++		if p[0] != 0x03 {
++			return nil
++		}
++		if len(p)-1 <= limit {
++			// Inject a stale response with mismatched seq before the real bare 1-byte DPD-RESP.
++			stale := make([]byte, 1+dtlsProbeHeaderSize)
++			stale[0] = 0x04
++			copy(stale[1:5], dtlsProbeMagic)
++			binary.BigEndian.PutUint16(stale[5:7], 0xffff)
++			binary.BigEndian.PutUint16(stale[7:9], uint16(len(p)-1))
++			conn.push(stale)
++			conn.push([]byte{0x04})
++		}
++		return nil
++	})
++
++	cfg := fastProbeConfig(1399)
++	mtu, probed, err := probeDTLSPathMTU(conn, nil, cfg)
++	if err != nil {
++		t.Fatalf("probeDTLSPathMTU error: %v", err)
++	}
++	if !probed || mtu > limit || mtu < limit-cfg.StepTolerance {
++		t.Fatalf("bare DPD-RESP probe = (%d, %t), want in [%d, %d]",
++			mtu, probed, limit-cfg.StepTolerance, limit)
++	}
++}
++
++func TestProbeDTLSPathMTUForwardsDataAndRepliesPeerDPD(t *testing.T) {
++	cSess := (&session.Session{}).NewConnSession(&http.Header{})
++	var peerDPDReply []byte
++	var conn *mockDTLSProbeConn
++	conn = newMockDTLSProbeConn(func(p []byte) error {
++		switch p[0] {
++		case 0x03:
++			// Deliver an inbound DATA packet, a peer DPD-REQ, and a KEEPALIVE before DPD-RESP.
++			conn.push([]byte{0x00, 0x45, 0x00, 0x00, 0x14})
++			conn.push([]byte{0x03, 0xaa, 0xbb})
++			conn.push([]byte{0x07})
++			resp := append([]byte(nil), p...)
++			resp[0] = 0x04
++			conn.push(resp)
++		case 0x04:
++			peerDPDReply = append([]byte(nil), p...)
++		}
++		return nil
++	})
++
++	mtu, probed, err := probeDTLSPathMTU(conn, cSess, fastProbeConfig(1399))
++	if err != nil || !probed || mtu != 1399 {
++		t.Fatalf("probeDTLSPathMTU = (%d, %t, %v), want (1399, true, nil)", mtu, probed, err)
++	}
++
++	select {
++	case pl := <-cSess.PayloadIn:
++		defer ReleasePayloadBuffer(pl)
++		if !bytes.Equal(pl.Data, []byte{0x45, 0x00, 0x00, 0x14}) {
++			t.Fatalf("forwarded DATA = %x, want 45000014", pl.Data)
++		}
++	default:
++		t.Fatal("inbound DATA frame received during probe was dropped")
++	}
++
++	if !bytes.Equal(peerDPDReply, []byte{0x04, 0xaa, 0xbb}) {
++		t.Fatalf("peer DPD reply = %x, want 04aabb", peerDPDReply)
++	}
++}
++
++func TestProbeDTLSPathMTUAbortsOnDisconnectOrSessionClose(t *testing.T) {
++	t.Run("peer-disconnect", func(t *testing.T) {
++		cSess := (&session.Session{}).NewConnSession(&http.Header{})
++		var conn *mockDTLSProbeConn
++		conn = newMockDTLSProbeConn(func(_ []byte) error {
++			conn.push([]byte{0x05})
++			return nil
++		})
++		_, _, err := probeDTLSPathMTU(conn, cSess, fastProbeConfig(1399))
++		if !errors.Is(err, errDTLSProbeDisconnected) {
++			t.Fatalf("err = %v, want %v", err, errDTLSProbeDisconnected)
++		}
++	})
++
++	t.Run("session-closed", func(t *testing.T) {
++		cSess := (&session.Session{}).NewConnSession(&http.Header{})
++		cSess.Close()
++		conn := newMockDTLSProbeConn(func(_ []byte) error {
++			return io.EOF
++		})
++		_, _, err := probeDTLSPathMTU(conn, cSess, fastProbeConfig(1399))
++		if !errors.Is(err, errDTLSProbeClosed) {
++			t.Fatalf("err = %v, want %v", err, errDTLSProbeClosed)
++		}
++	})
++}
++
++func TestProbeDTLSPathMTURespectsTotalBudget(t *testing.T) {
++	const limit = 1000
++	var conn *mockDTLSProbeConn
++	conn = newMockDTLSProbeConn(func(p []byte) error {
++		if p[0] == 0x03 && len(p)-1 <= limit {
++			resp := append([]byte(nil), p...)
++			resp[0] = 0x04
++			conn.push(resp)
++		}
++		return nil
++	})
++
++	cfg := fastProbeConfig(1399)
++	cfg.AttemptTimeout = 20 * time.Millisecond
++	cfg.Retries = 0
++	cfg.TotalTimeout = 45 * time.Millisecond
++
++	mtu, probed, err := probeDTLSPathMTU(conn, nil, cfg)
++	if err != nil {
++		t.Fatalf("probeDTLSPathMTU error: %v", err)
++	}
++	if !probed {
++		t.Fatal("expected probed=true once MinMTU succeeded")
++	}
++	if mtu < cfg.MinMTU || mtu > limit {
++		t.Fatalf("budget-bounded MTU = %d, want in [%d, %d]", mtu, cfg.MinMTU, limit)
++	}
++}
++
++func TestProbeDTLSPathMTUSmallUpperSkipsBinarySearch(t *testing.T) {
++	conn := newMockDTLSProbeConn(nil)
++	mtu, probed, err := probeDTLSPathMTU(conn, &session.ConnSession{PayloadIn: make(chan *proto.Payload, 1)}, fastProbeConfig(576))
++	if err != nil || !probed || mtu != 576 {
++		t.Fatalf("probeDTLSPathMTU = (%d, %t, %v), want (576, true, nil)", mtu, probed, err)
++	}
++	if conn.writeCount() != 0 {
++		t.Fatalf("expected 0 writes when UpperMTU <= MinMTU, got %d", conn.writeCount())
++	}
++}

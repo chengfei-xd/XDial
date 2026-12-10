@@ -29,6 +29,10 @@ type anyConnectSessionDiagnostics interface {
 	XDialDiagnosticsJSON() string
 }
 
+type anyConnectEffectiveMTUReader interface {
+	XDialEffectiveMTU() int
+}
+
 // defaultClientVersion may be set at build time via
 // -ldflags "-X github.com/kafeifei/xdial/core/engine.defaultClientVersion=...".
 // SetClientVersion takes precedence over this build-time value.
@@ -132,11 +136,18 @@ func (c *VPNClient) Connect(cfg VPNConfig) (*VPNInfo, error) {
 		return nil, fmt.Errorf("no session after connect")
 	}
 
+	effectiveMTU := cSess.MTU
+	if reader, ok := any(cSess).(anyConnectEffectiveMTUReader); ok {
+		if current := reader.XDialEffectiveMTU(); current > 0 {
+			effectiveMTU = current
+		}
+	}
+
 	c.info = &VPNInfo{
 		VPNAddress: cSess.VPNAddress,
 		VPNMask:    cSess.VPNMask,
 		DNS:        cSess.DNS,
-		MTU:        cSess.MTU,
+		MTU:        effectiveMTU,
 		ServerAddr: cSess.ServerAddress,
 	}
 

@@ -3,8 +3,10 @@ package engine
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 
 	"sslcon/proto"
@@ -22,17 +24,57 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 )
 
-const nicID = 1
+const (
+	nicID               = 1
+	defaultVPNBridgeMTU = 1399
+	maxVPNBridgeMTU     = 65535
+)
+
+type anyConnectMTUSubscriber interface {
+	XDialWatchMTU(callback func(int)) (int, func())
+}
+
+// dynamicMTUEndpoint wraps gVisor's channel.Endpoint so the NIC MTU read by
+// gVisor's IPv4 fragmentation and TCP MSS calculations can be updated live as
+// DTLS encapsulation overhead or path MTU discovery lowers the effective limit.
+type dynamicMTUEndpoint struct {
+	*channel.Endpoint
+	mtu atomic.Uint32
+}
+
+var (
+	_ stack.LinkEndpoint = (*dynamicMTUEndpoint)(nil)
+	_ stack.GSOEndpoint  = (*dynamicMTUEndpoint)(nil)
+)
+
+func newDynamicMTUEndpoint(size int, mtu uint32) *dynamicMTUEndpoint {
+	ep := &dynamicMTUEndpoint{
+		Endpoint: channel.New(size, mtu, ""),
+	}
+	ep.mtu.Store(mtu)
+	return ep
+}
+
+func (e *dynamicMTUEndpoint) MTU() uint32 {
+	return e.mtu.Load()
+}
+
+func (e *dynamicMTUEndpoint) SetMTU(mtu uint32) uint32 {
+	return e.mtu.Swap(mtu)
+}
 
 type VPNBridge struct {
-	s           *stack.Stack
-	ep          *channel.Endpoint
-	addr        netip.Addr
-	releaseIn   func(*proto.Payload)
-	upPackets   atomic.Uint64
-	upBytes     atomic.Uint64
-	downPackets atomic.Uint64
-	downBytes   atomic.Uint64
+	s            *stack.Stack
+	ep           *dynamicMTUEndpoint
+	addr         netip.Addr
+	releaseIn    func(*proto.Payload)
+	mtuWatchMu   sync.Mutex
+	stopMTUWatch func()
+	closed       bool
+	upPackets    atomic.Uint64
+	upBytes      atomic.Uint64
+	downPackets  atomic.Uint64
+	downBytes    atomic.Uint64
 }
 
 type VPNBridgeStats struct {
@@ -40,6 +82,20 @@ type VPNBridgeStats struct {
 	UpBytes     uint64 `json:"up_bytes"`
 	DownPackets uint64 `json:"down_packets"`
 	DownBytes   uint64 `json:"down_bytes"`
+	MTU         uint32 `json:"mtu,omitempty"`
+}
+
+func normalizeBridgeMTU(mtu int) uint32 {
+	if mtu <= 0 {
+		return defaultVPNBridgeMTU
+	}
+	if mtu < int(header.IPv4MinimumMTU) {
+		return header.IPv4MinimumMTU
+	}
+	if mtu > maxVPNBridgeMTU {
+		return maxVPNBridgeMTU
+	}
+	return uint32(mtu)
 }
 
 func NewVPNBridge(vpnAddr string, mtu int) (*VPNBridge, error) {
@@ -56,7 +112,7 @@ func NewVPNBridge(vpnAddr string, mtu int) (*VPNBridge, error) {
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol},
 	})
 
-	ep := channel.New(512, uint32(mtu), "")
+	ep := newDynamicMTUEndpoint(512, normalizeBridgeMTU(mtu))
 	if tcpErr := s.CreateNIC(nicID, ep); tcpErr != nil {
 		return nil, fmt.Errorf("create nic: %s", tcpErr)
 	}
@@ -83,10 +139,57 @@ func NewVPNBridge(vpnAddr string, mtu int) (*VPNBridge, error) {
 	}, nil
 }
 
-// Start bridges sslcon packet channels ↔ gVisor netstack.
+// Start bridges sslcon packet channels ↔ gVisor netstack and subscribes to
+// dynamic MTU updates from the AnyConnect session when supported.
 func (b *VPNBridge) Start(cSess *session.ConnSession) {
+	if subscriber, ok := any(cSess).(anyConnectMTUSubscriber); ok {
+		currentMTU, stop := subscriber.XDialWatchMTU(func(mtu int) {
+			b.SetMTU(mtu)
+		})
+		if currentMTU > 0 {
+			b.SetMTU(currentMTU)
+		}
+		b.bindMTUWatchStop(stop)
+	}
 	go b.vpnToStack(cSess)
 	go b.stackToVPN(cSess)
+}
+
+func (b *VPNBridge) bindMTUWatchStop(stop func()) {
+	if stop == nil {
+		return
+	}
+	b.mtuWatchMu.Lock()
+	if b.closed {
+		b.mtuWatchMu.Unlock()
+		stop()
+		return
+	}
+	prev := b.stopMTUWatch
+	b.stopMTUWatch = stop
+	b.mtuWatchMu.Unlock()
+	if prev != nil {
+		prev()
+	}
+}
+
+// MTU returns the active NIC MTU used by the gVisor network stack.
+func (b *VPNBridge) MTU() int {
+	return int(b.ep.MTU())
+}
+
+// SetMTU dynamically updates the gVisor NIC MTU so subsequent TCP MSS
+// negotiation and IPv4 fragmentation respect the effective tunnel ceiling.
+func (b *VPNBridge) SetMTU(mtu int) bool {
+	if mtu < int(header.IPv4MinimumMTU) || mtu > maxVPNBridgeMTU {
+		return false
+	}
+	prev := b.ep.SetMTU(uint32(mtu))
+	if int(prev) == mtu {
+		return false
+	}
+	slog.Info("updated VPN bridge MTU", "prev", prev, "mtu", mtu)
+	return true
 }
 
 // vpnToStack reads decrypted IP packets from sslcon and injects into gVisor.
@@ -158,6 +261,7 @@ func (b *VPNBridge) Stats() VPNBridgeStats {
 		UpBytes:     b.upBytes.Load(),
 		DownPackets: b.downPackets.Load(),
 		DownBytes:   b.downBytes.Load(),
+		MTU:         b.ep.MTU(),
 	}
 }
 
@@ -203,6 +307,14 @@ func (b *VPNBridge) DialUDP(laddr, raddr *net.UDPAddr) (net.Conn, error) {
 }
 
 func (b *VPNBridge) Close() {
+	b.mtuWatchMu.Lock()
+	b.closed = true
+	stop := b.stopMTUWatch
+	b.stopMTUWatch = nil
+	b.mtuWatchMu.Unlock()
+	if stop != nil {
+		stop()
+	}
 	b.ep.Close()
 	b.s.Close()
 }
